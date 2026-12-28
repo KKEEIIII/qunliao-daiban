@@ -26,7 +26,8 @@ param(
   [switch]$ScreenMode,       # 强制屏幕截取模式
   [string]$ConfigPath = '',  # 指定配置文件（默认 config-qq.json）。回归测试用来试不同抓图分辨率，不动线上配置
   [switch]$NoAutoClick,      # Maa 模式下也只读当前打开的群（不逐行点开）
-  [switch]$Calibrate         # 只标定布局：量出 QQ 窗口的列表宽度/列表上沿，写 layout-profile-qq.txt 后退出
+  [switch]$Calibrate,        # 只标定布局：量出 QQ 窗口的列表宽度/列表上沿，写 layout-profile-qq.txt 后退出
+  [switch]$RebaselineAnchors # ⚠️ 已弃用（2026-12-05 用过一次）；保留仅供回滚，不要再跑
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,96 @@ function Log([string]$m) {
 function Norm([string]$s) { if ($null -eq $s) { return '' } return (($s -replace '\s', '') -replace '[：:，。、．（）()]', '') }
 
 # 按 config.chatRules.match 将多个 OCR 白名单词归并成一个逻辑群；未归入规则组的词各自成组。
+function Get-QqClickStateDecision {
+  <# 纯状态决策 helper：供回归测试和 Read-QqTarget 共用。
+     返回 Continue/StopUnchanged/StopUnknown/SameChat，避免把未切换伪装成白名单不匹配。 #>
+  param([bool]$AlreadySameChat,[bool]$ListReady,[bool]$OldWasWhitelisted,[string]$OldHeader,
+    [string]$NewHeader,[int]$StableCount,[int]$StableLimit=2,[bool]$HeaderValid=$true,[int]$Attempt=1,[int]$MaxAttempts=4)
+  if (-not $ListReady) { return 'StopListDesync' }
+  if ($AlreadySameChat) { return 'SameChat' }
+  if ($HeaderValid) {
+    if ($OldHeader -and (Norm $OldHeader) -eq (Norm $NewHeader)) {
+      if ($StableCount -ge $StableLimit) { return 'StopUnchanged' }
+      return 'Wait'
+    }
+    return 'Continue'
+  }
+  if ($Attempt -ge $MaxAttempts) { return 'StopUnknown' }
+  return 'Wait'
+}
+
+function Test-QqClickStateDecision {
+  # Pure helper: classifies the post-click page state without sending input.
+  param([bool]$AlreadySameChat,[bool]$ListReady,[bool]$OldWasWhitelisted,[string]$OldHeader,
+    [string]$NewHeader,[int]$StableCount,[int]$StableLimit=2,[bool]$HeaderValid=$true,[int]$Attempt=1,[int]$MaxAttempts=4)
+  if (-not $ListReady) { return 'StopListDesync' }
+  if ($AlreadySameChat) { return 'SameChat' }
+  if ($HeaderValid) {
+    if ($OldHeader -and (Norm $OldHeader) -eq (Norm $NewHeader)) {
+      if ($StableCount -ge $StableLimit) { return 'StopUnchanged' }
+      return 'Wait'
+    }
+    return 'Continue'
+  }
+  if ($Attempt -ge $MaxAttempts) { return 'StopUnknown' }
+  return 'Wait'
+}
+
+function ConvertTo-QqListSignature {
+  param([AllowEmptyCollection()][object[]]$Rows,[double]$CaptureW,[double]$CaptureH,[double]$XFrom=0.08,[double]$XTo=0.42)
+  $x0=[int]($CaptureW*$XFrom); $x1=[int]($CaptureW*$XTo)
+  $y0=[int]($CaptureH*0.12); $y1=[int]($CaptureH*0.96)
+  return (@($Rows | Where-Object { $_.x -ge $x0 -and $_.x -lt $x1 -and $_.y -ge $y0 -and $_.y -lt $y1 -and -not [string]::IsNullOrWhiteSpace([string]$_.text) } | Sort-Object y |
+      ForEach-Object { ([string]$_.text -replace '\s','').Trim() }) -join '|')
+}
+
+function Get-QqListSignature {
+  param($Ctx,[string]$ShotDir='',[string]$Tag='sig',[double]$XFrom=0.08,[double]$XTo=0.42)
+  if ([string]::IsNullOrWhiteSpace($ShotDir)) { $ShotDir = [System.IO.Path]::GetTempPath() }
+  if ([string]::IsNullOrWhiteSpace($Tag)) { $Tag = 'sig-' + [guid]::NewGuid().ToString('N') }
+  $path=Join-Path $ShotDir ("qq-sig-{0}.png" -f $Tag)
+  $s=Get-QqShot -Ctx $Ctx -Path $path
+  return (ConvertTo-QqListSignature -Rows @($s.rows) -CaptureW ([double]$Ctx.captureW) -CaptureH ([double]$Ctx.captureH) -XFrom $XFrom -XTo $XTo)
+}
+
+function Test-QqHistoryTextBoundary {
+  param([object[]]$Lines, [string[]]$Anchors)
+  # A single repeated sender or UI label is not a reliable history boundary.
+  # 2026-12-05：门槛从 8 字降到 6 字，配合模糊匹配；仍然要求至少 2 行命中。
+  $usable = @($Anchors | Where-Object { (($_ -replace '\s', '').Length -ge 6) } | Select-Object -Unique)
+  if ($usable.Count -lt 2) { return $false }
+  $text = @($Lines | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.text } })
+  return (Test-ChatAnchorHit -Lines $text -Anchors $usable -MinimumHits 2)
+}
+
+function Get-QqListResetDecision {
+  # 到顶只在“有效列表签名非空且连续两次相同”时成立。签名为空/低质量不得被当作重复。
+  param([string]$Previous,[string]$Current)
+  return (-not [string]::IsNullOrWhiteSpace($Previous) -and -not [string]::IsNullOrWhiteSpace($Current) -and $Previous -eq $Current)
+}
+
+function Test-QqListClickAllowed {
+  param([bool]$ListReady,[bool]$StopScreen,[bool]$NoAutoClick,[bool]$ReadOpen)
+  if ($NoAutoClick -or $ReadOpen) { return $false }  # explicit read-only modes never click
+  return ($ListReady -and -not $StopScreen)
+}
+
+function Test-QqCandidateLikelyPreview {
+  # OCR 行明显像联系人/预览时，空渲染只跳过该行；白名单样式候选仍停止整屏。
+  param([string]$Name,[string]$Guess,[string[]]$Whitelist=@())
+  $n = ([string]$Name -replace '\s','')
+  if ([string]::IsNullOrWhiteSpace($n)) { return $true }
+  # 2026-11-19：**先判"明显是预览行"，再判白名单**（原来是反的）。
+  #   实测反例：候选名「副台林冰冰示例学校新闻：个是总red..」因为含"示例学校新闻"被判成"白名单样式"，
+  #   点开是空渲染 → 整屏剩余 8 个候选全被放弃（19:09 那轮只读到 1 个群、覆盖 1/8）。
+  #   群名里几乎不会带冒号，而预览行几乎必然带"发送人：内容"，所以冒号/预览特征要优先。
+  if ($n -match '[:：]') { return $true }
+  if ($n -match '收到|回复|回了|昨天|今天') { return $true }
+  foreach($g in @($Whitelist)) { if($g -and (Test-QqPrefixText -Name $n -Pattern ([string]$g))){ return $false } }
+  if ($n.Length -gt 18 -and [string]::IsNullOrWhiteSpace($Guess)) { return $true }
+  return $false
+}
+
 function Get-QqLogicalGroups {
   param([string[]]$Whitelist = @(), [object[]]$Rules = @())
   $groups = @(); $used = @{}
@@ -108,7 +199,10 @@ function Test-QqLogicalGroupFound {
 }
 function Get-QqMissingLogicalGroups {
   param([object[]]$Groups = @(), [hashtable]$Found = @{})
-  return ,@($Groups | Where-Object { -not $Found.ContainsKey([string]$_.key) })
+  # 2026-11-17：去掉原来的 `return ,@(...)`。那个逗号会把整组包成**一个对象**，
+  # 于是调用方 `... | ForEach-Object { Format-QqLogicalGroup $_ }` 只收到一个数组，
+  # 日志里就打印成 `System.Object[]`（真事故：日志写"本轮没读到的逻辑群：System.Object[]"）。
+  return @($Groups | Where-Object { -not $Found.ContainsKey([string]$_.key) })
 }
 function Get-QqMissingAliases {
   param([object[]]$Groups = @(), [hashtable]$Found = @{})
@@ -116,7 +210,8 @@ function Get-QqMissingAliases {
   foreach ($group in @(Get-QqMissingLogicalGroups -Groups $Groups -Found $Found)) {
     foreach ($alias in @($group.aliases)) { if ($alias -and $aliases -notcontains [string]$alias) { $aliases += [string]$alias } }
   }
-  return ,$aliases
+  # 同上：原来是 `return ,$aliases`，会让 `($missingNow -join '、')` 打印成 `System.Object[]`
+  return $aliases
 }
 function Format-QqLogicalGroup {
   param($Group)
@@ -124,6 +219,44 @@ function Format-QqLogicalGroup {
   $aliases = @($Group.aliases)
   if ($aliases.Count -le 1) { return [string]$Group.key }
   return ('{0}（别名：{1}）' -f $Group.key, (($aliases | Select-Object -Skip 1) -join '/'))
+}
+
+# ── 「滚轮点被挡住 → 临时把 QQ 提到最前再滚」（2026-11-17，用户要求）────────────────────────
+# 背景：QQ 聊天区经常被别的窗口盖着（DSH 自己的 GUI 就压在上面），于是 Get-QqChatScreenPoint
+#   抛「滚轮候选点均被遮挡」→ 历史补扫、滚动找群被整段跳过，只能读当前可见的那 6~7 个群，
+#   覆盖统计长期漏「班级群」「某学校-智能体开发比赛」。
+# 做法：置顶一下再滚，滚完立刻还原到原来的 z 序。锚点 = 置顶前 QQ 下面那个**别的进程**的窗口，
+#   与 Invoke-QqTopmostToTop 用的是同一套（它已经在生产里用，实测能正确还原）。
+# ⚠️ 任何提前返回 / 抛异常都必须还原，否则 QQ 会一直压在别人上面 → 统一走 $script:QqFrontState，
+#    入口层（-Once 与 while 循环）各有一处兜底还原。
+function Enter-QqTempFront {
+  param([Parameter(Mandatory=$true)]$Ctx)
+  $script:QqFrontState = $null
+  $h = $Ctx.win.hwnd
+  if (-not [WxNative]::IsValidWindow($h)) { return $null }
+  $wasTop = [WxNative]::IsTopmost($h)
+  $pidOwn = [uint32]0; [void][WxNative]::GetWindowThreadProcessId($h,[ref]$pidOwn)
+  $anchor = [IntPtr]::Zero; $cur = [WxNative]::ZPrev($h); $guard = 0
+  while ($cur -ne [IntPtr]::Zero -and $guard -lt 40) {
+    $p2=[uint32]0; [void][WxNative]::GetWindowThreadProcessId($cur,[ref]$p2); $guard++
+    if($p2 -ne $pidOwn){$anchor=$cur;break}; $cur=[WxNative]::ZPrev($cur)
+  }
+  $SWP=0x1 -bor 0x2 -bor 0x10
+  try { [void][WxNative]::SetWindowPos($h,[IntPtr]::new(-1),0,0,0,0,$SWP) } catch { return $null }
+  Start-Sleep -Milliseconds 200
+  $script:QqFrontState = [pscustomobject]@{ hwnd=$h; wasTop=$wasTop; anchor=$anchor }
+  return $script:QqFrontState
+}
+function Restore-QqFront {
+  $st = $script:QqFrontState
+  if (-not $st) { return }
+  $script:QqFrontState = $null
+  if ($st.wasTop) { return }   # 本来就是置顶状态 → 不用还原
+  $SWP=0x1 -bor 0x2 -bor 0x10
+  try {
+    [void][WxNative]::SetWindowPos($st.hwnd,[IntPtr]::new(-2),0,0,0,0,$SWP)   # 取消 topmost
+    if($st.anchor -ne [IntPtr]::Zero){[void][WxNative]::SetWindowPos($st.hwnd,$st.anchor,0,0,0,0,$SWP)}   # 插回原位置
+  } catch { Log ('  [warn] Restore-QqFront 还原 z 序失败：' + $_.Exception.Message) }
 }
 
 # QQ 完整轮次历史：7 天留存、2MiB 上限；用 JavaScriptSerializer + UTF8 无 BOM 原子重写，
@@ -146,6 +279,12 @@ function Finish-QqRoundObservation {
   param([ValidateSet('complete','env-skip','failure')][string]$Status)
   if ($script:QqWheelObstructed) { $Status = 'env-skip' }
   $detail = Get-QqRoundCoverageDetail
+  # -Peek 是空跑：不把这一轮写进 qq-rounds.jsonl（否则自检的 24h 覆盖率会把调试轮也算进去）。
+  if ($Peek) {
+    $script:QqCoverageNote = $detail.note
+    Log '（-Peek：不写轮次覆盖记录）'
+    return $detail
+  }
   $missed = if ($Status -eq 'complete') { @($detail.missed) } else { @() }
   [void](Write-QqRoundObservation -Status $Status -Groups @($detail.groups) -Success @($detail.success) -Missed $missed)
   $script:QqCoverageNote = $detail.note
@@ -245,6 +384,12 @@ function Test-QqMatch([string]$name, [string]$pattern) {
   if ($b.Length -ge 5 -and $a -match '^[0-9]{1,4}.+$' -and ($a -replace '^[0-9]{1,4}', '') -ieq $b) { return $true }
   # 短关键词仅作兼容性匹配；完整群名不走包含/编辑距离，避免跨群归属。
   if ($b.Length -le 4 -and $a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  # 2026-11-17（用户要求）：QQ 的 OCR 会把标点读成汉字 —— 实测列表里
+  #   `某学校-智能体开发比赛` 被读成 `某学校一智能体开发比赛`（连字符→「一」），
+  #   白名单全名做"全文相等"就永远对不上，于是这个群明明点开了、却一直不算读到。
+  #   所以 ≥5 字的群名允许"包含"匹配：这类名字足够长，误配风险很小；
+  #   短词（示例群F/示例部门/示例群B 等 ≤4 字）仍然只走开头匹配，避免"某学校"吃掉"示例学校新闻"。
+  if ($b.Length -ge 5 -and $a.Contains($b)) { return $true }
   return $false
 }
 # 粗筛（只用来挑"值得点开看看"的行；真正的白名单判定一律用点开后的聊天头部）
@@ -310,9 +455,27 @@ function Get-QqGridAuto {
     $measPitch = [double]$sorted[[int][math]::Floor($sorted.Count / 2)]
   }
   $p0 = if ($measPitch -ge 24) { [int][math]::Round($measPitch) } else { [int][math]::Round(57.0 * $sf) }
+  # 2026-11-19：**实测行距很稳时，就只信它**。
+  #   起因：真实行距 ~80px，但"命中数"打分总把 65/69px 选出来（错的行距靠同一行重复命中刷分），
+  #   网格越往下越漂 → 点到预览行 → CHAT_RENDER_EMPTY → 整屏候选被放弃，覆盖掉到 1/8。
+  #   判据：群名行间隔 ≥4 个、且其中 ≥70% 与中位数的差 ≤8px（这时行距是可信的）。
+  $pitchStable = $false
+  if ($nameYs.Count -ge 5 -and $measPitch -ge 24) {
+    $gaps2 = @()
+    for ($gi = 1; $gi -lt $nameYs.Count; $gi++) { $gaps2 += ($nameYs[$gi] - $nameYs[$gi - 1]) }
+    if ($gaps2.Count -ge 4) {
+      $near = @($gaps2 | Where-Object { [Math]::Abs([double]$_ - $measPitch) -le 8 }).Count
+      if ($near -ge [Math]::Ceiling($gaps2.Count * 0.7)) { $pitchStable = $true }
+    }
+  }
   $candPitch = @()
-  for ($d = -6; $d -le 6; $d++) { $p = $p0 + $d; if ($p -ge 24) { $candPitch += $p } }
-  $candPitch += @(38, 42, 46, 50, 54, 57, 61, 65, 69, 73, 77, 81, 86, 92, 98, 104)
+  if ($pitchStable) {
+    # 只在实测值 ±3 里挑首行对齐（行距本身不再让"命中数"去决定）
+    foreach ($d in @(-3, -2, -1, 0, 1, 2, 3)) { $p = $p0 + $d; if ($p -ge 24) { $candPitch += $p } }
+  } else {
+    for ($d = -6; $d -le 6; $d++) { $p = $p0 + $d; if ($p -ge 24) { $candPitch += $p } }
+    $candPitch += @(38, 42, 46, 50, 54, 57, 61, 65, 69, 73, 77, 81, 86, 92, 98, 104)
+  }
   $candPitch = @($candPitch | Sort-Object -Unique)
   $candFirst = @()
   if ($nameYs.Count -gt 0) {
@@ -323,11 +486,16 @@ function Get-QqGridAuto {
     foreach ($first in $candFirst) {
       if ($first -lt 20) { continue }
       $rr = Get-QqSessionRows -Ctx $Ctx -Rows $Rows -MaxRows $MaxRows -RowHeightOverride $p -FirstRowYOverride $first
-      $score = 0; $chars = 0
+      $score = 0; $chars = 0; $hitGroups = @{}
       foreach ($r in $rr) {
         $chars += ([string]$r.name).Length
-        foreach ($g in $Whitelist) { if (Test-QqPrefix -name $r.name -pattern $g) { $score++; break } }
+        foreach ($g in $Whitelist) { if (Test-QqPrefix -name $r.name -pattern $g) { $hitGroups[$g] = $true; break } }
       }
+      # 2026-11-19：改成"命中的**不同群**数"，不是"命中的行数"。
+      #   原来行距偏小时，同一行的 OCR 文本会被塞进多个网格格位 → 同一个群被数好几次，
+      #   于是**错的行距反而得分更高**（实测真实行距 ≈80px，却总选出 65/69px），
+      #   网格越往下越漂、点到预览行，最终触发 CHAT_RENDER_EMPTY 把整屏候选全放弃。
+      $score = $hitGroups.Count
       $dev = [Math]::Abs($p - $p0)
       if ($score -gt $bestScore -or
         ($score -eq $bestScore -and $dev -lt $bestDev) -or
@@ -352,7 +520,9 @@ function Get-QqGridAuto {
     $baseCfgPitch = $rowH * ([double]$Ctx.captureH / 720.0)
   } catch { }
   $pitchRejected = $false
-  if ($baseCfgPitch -ge 24 -and $best.pitch -gt 0) {
+  # 注意：实测行距已判定为稳定时（$pitchStable），不再用"配置基准"去否决它——
+  #   真实行距随窗口大小/缩放变，配置里的 57 只是 720 高时的标定值，不该压过本屏实测。
+  if ($baseCfgPitch -ge 24 -and $best.pitch -gt 0 -and -not $pitchStable) {
     $off = [Math]::Abs([double]$best.pitch - $baseCfgPitch) / $baseCfgPitch
     # 阈值 15%（原 25% 太松：实测抓图高 1024 时基准是 81px，自动量的 61px 偏差 24.7%，
     #   正好卡在 25% 门槛下面逃过否决，而实际群名行间隔就是 79~81 —— 基准是对的）。
@@ -369,17 +539,18 @@ function Get-QqGridAuto {
         $bx2 = [double]$Ctx.captureW * 0.42
         $by0 = [double]$Ctx.captureH * 0.08
         $altFirst = @($Rows | Where-Object { $_.x -ge $bx1 -and $_.x -le $bx2 -and $_.y -ge $by0 } | Sort-Object y | ForEach-Object { [int]$_.y } | Select-Object -Unique)
-      } catch { }
+      } catch { Log ('  [warn] 行距自适应备用区域计算失败：' + $_.Exception.Message) }
       if ($altFirst.Count -eq 0) { $altFirst = @($nameYs) }
       if ($altFirst.Count -eq 0) { $altFirst = @([int]$best.first) }
       $better = $null; $betterScore = -1
       foreach ($f0 in $altFirst) {
         if ($f0 -lt 20) { continue }
         $rr = Get-QqSessionRows -Ctx $Ctx -Rows $Rows -MaxRows $MaxRows -RowHeightOverride $newPitch -FirstRowYOverride $f0
-        $sc = 0
+        $scHit = @{}
         foreach ($r in $rr) {
-          foreach ($g in $Whitelist) { if (Test-QqPrefix -name $r.name -pattern $g) { $sc++; break } }
+          foreach ($g in $Whitelist) { if (Test-QqPrefix -name $r.name -pattern $g) { $scHit[$g] = $true; break } }
         }
+        $sc = $scHit.Count   # 同上：只数"不同的群"，避免同一个群被重复计数
         if ($sc -gt $betterScore) { $betterScore = $sc; $better = [pscustomobject]@{ rows = $rr; pitch = $newPitch; first = [int]$f0 } }
       }
       # 只有"不比自动结果差"就采纳（2026-10-27 再修：原来要求"严格更好"，
@@ -395,21 +566,112 @@ function Get-QqGridAuto {
 
 Add-Type -AssemblyName System.Drawing
 
-function Find-QqMainWindow {
-  # 只按"可见 + 最大"选，不够可靠（有诱饵窗口）→ Maa 模式会用截图验证
+function Get-QqWindowRows {
+  <# 2026-12-03：QQ 专用窗口枚举（不过滤尺寸）。
+     ListTopWindows 会丢掉 w<200/h<150 的窗口，而 QQ 最小化后主面板正好是 159x27
+     → 旧逻辑既找不到它、也不会去还原（12-02 13:09 那轮就是这么白跑的）。
+     这里用 ListQqWindows，并用 WS_MINIMIZE(0x20000000) 区分"真·最小化主面板"
+     和 QQ 的诱饵/辅助窗口（800x600、699x614、46x38…）。 #>
   $procs = @(Get-Process -Name $cfg.processName -ErrorAction SilentlyContinue)
-  if ($procs.Count -eq 0) { return $null }
+  if ($procs.Count -eq 0) { return @() }
   $pids = @($procs | ForEach-Object { [UInt32]$_.Id })
-  $cands = @()
-  foreach ($line in [WxNative]::ListTopWindows($pids)) {
+  $out = @()
+  foreach ($line in [WxNative]::ListQqWindows($pids)) {
     $p = $line -split '\|'
+    if ($p.Count -lt 10) { continue }
     if ($p[7] -ne $cfg.windowClass) { continue }
     if ($p[8] -ne $cfg.windowTitle) { continue }
-    if ($p[1] -ne 'True') { continue }
-    $cands += [pscustomobject]@{ hwnd = [IntPtr][int64]$p[0]; vis = $p[1]; w = [int]$p[5]; h = [int]$p[6] }
+    $w = [int]$p[5]; $h = [int]$p[6]
+    $style = 0L
+    try { $style = [Convert]::ToInt64(($p[9] -replace '^0x', ''), 16) } catch { }
+    $min = ($p[2] -eq 'True') -or (($style -band 0x20000000) -ne 0)
+    # 诱饵尺寸按 DPI 归一化后再比对：125% 下 800x600 的诱饵实际是 1000x750，
+    # 直接用物理像素比会漏掉（2026-12-03 实测）。
+    $dpi = 0
+    try { $dpi = [WxNative]::GetDpiForWindow([IntPtr][int64]$p[0]) } catch { }
+    $f = if ($dpi -gt 0) { $dpi / 96.0 } else { 1.0 }
+    $nw = [int][math]::Round($w / $f); $nh = [int][math]::Round($h / $f)
+    $knownDecoy = (($nw -eq 800 -and $nh -eq 600) -or ($nw -eq 699 -and $nh -eq 614) -or ($nw -eq 640 -and $nh -eq 424))
+    $tinyHelper = (($w -lt 100 -or $h -lt 100) -and -not $min)
+    $out += [pscustomobject]@{
+      hwnd = [IntPtr][int64]$p[0]; vis = ($p[1] -eq 'True'); min = $min
+      w = $w; h = $h; decoy = ($knownDecoy -or $tinyHelper)
+    }
   }
+  return @($out)
+}
+
+function Find-QqMainWindow {
+  # 只按"可见 + 最大"选不够可靠（有诱饵窗口）→ Maa 模式会用截图验证。
+  # 2026-12-03：改用 Get-QqWindowRows（不过滤尺寸），最小化的主面板也要能认出来。
+  $cands = @(Get-QqWindowRows | Where-Object { $_.vis -and -not $_.decoy })
   if ($cands.Count -eq 0) { return $null }
+  $minCands = @($cands | Where-Object { $_.min })
+  if ($minCands.Count -gt 0) { return ($minCands | Sort-Object { $_.w * $_.h } -Descending | Select-Object -First 1) }
   return ($cands | Sort-Object { $_.w * $_.h } -Descending | Select-Object -First 1)
+}
+
+function Find-QqTrayMainWindow {
+  # 2026-12-02：QQ 主面板收进托盘时窗口**还在**，只是 IsWindowVisible=False
+  #   （实测日志："匹配类名/标题的窗口：可见 0 个、隐藏 2 个"）。
+  # 2026-12-03：改走 Get-QqWindowRows（不过滤尺寸 + 过滤诱饵），
+  #   否则 159x27 的隐藏主面板会被 ListTopWindows 的 w<200 过滤掉，只剩 800x600 诱饵。
+  $cands = @(Get-QqWindowRows | Where-Object { -not $_.vis -and -not $_.decoy })
+  if ($cands.Count -eq 0) { return $null }
+  $minCands = @($cands | Where-Object { $_.min })
+  if ($minCands.Count -gt 0) { return ($minCands | Sort-Object { $_.w * $_.h } -Descending | Select-Object -First 1) }
+  return ($cands | Sort-Object { $_.w * $_.h } -Descending | Select-Object -First 1)
+}
+
+function Invoke-QqSummonFromTray {
+  <# 主面板在托盘里时把它唤出来。返回 $true = 现在有可采集的主窗口了。
+     ⚠️ 只"显示已经存在的窗口"，不启动 QQ、不点托盘图标：QQ 根本没运行时这里什么都不做，
+     仍然走原来的环境跳过分支 —— 不假装成功。 #>
+  param([switch]$Quiet)
+  $vis = Find-QqMainWindow
+  if ($vis) {
+    # ⚠️ 最小化的窗口 IsWindowVisible 仍是 True，但 Maa 抓不到、屏幕模式也要先还原。
+    #   2026-12-02 13:09 那轮就是这样白跑的；2026-12-03 又发现最小化时窗口只有 159x27，
+    #   会被 ListTopWindows 的 w<200 过滤掉 —— 所以 Find 已改走 ListQqWindows。
+    $tiny = ($null -ne $vis.w -and $null -ne $vis.h -and ([int]$vis.w -lt 300 -or [int]$vis.h -lt 250))
+    $isMin = [WxNative]::IsMin($vis.hwnd)
+    if ($vis.PSObject.Properties['min']) { $isMin = [bool]$vis.min -or $isMin }
+    if ($isMin -or $tiny) {
+      if (-not $Quiet) { Log ('QQ 主窗口是最小化/过小状态（hwnd={0} {1}x{2}）→ 还原' -f $vis.hwnd, $vis.w, $vis.h) }
+      try { [void][WxNative]::ShowWindow($vis.hwnd, 9) } catch { }   # SW_RESTORE
+      Start-Sleep -Milliseconds 900
+      $now = Find-QqMainWindow
+      $ok = ($now -and -not [WxNative]::IsMin($now.hwnd) -and [int]$now.w -ge 300 -and [int]$now.h -ge 250)
+      if ($ok) { return $true }
+      if (-not $Quiet) { Log ('  ⚠️ 还原后仍不可采集（hwnd={0} {1}x{2}）' -f $(if ($now) { $now.hwnd } else { 'null' }), $(if ($now) { $now.w } else { 0 }), $(if ($now) { $now.h } else { 0 })) }
+      return $false
+    }
+    return $true
+  }
+  $enabled = $true
+  if ($cfg -and $cfg.PSObject.Properties['summonFromTray']) { $enabled = [bool]$cfg.summonFromTray }
+  if (-not $enabled) { return $false }
+  $tray = Find-QqTrayMainWindow
+  if (-not $tray) { return $false }
+  if (-not $Quiet) { Log ('QQ 主面板在托盘里（hwnd={0} {1}x{2}）→ 尝试唤出' -f $tray.hwnd, $tray.w, $tray.h) }
+  try { [void][WxNative]::ShowWindow($tray.hwnd, 9) } catch { }   # SW_RESTORE
+  Start-Sleep -Milliseconds 900
+  $now = Find-QqMainWindow
+  $ok = ($now -and -not [WxNative]::IsMin($now.hwnd) -and [int]$now.w -ge 300 -and [int]$now.h -ge 250)
+  if (-not $ok) {
+    try { [void][WxNative]::ShowWindow($tray.hwnd, 5) } catch { }  # SW_SHOW
+    Start-Sleep -Milliseconds 900
+    $now = Find-QqMainWindow
+    $ok = ($now -and -not [WxNative]::IsMin($now.hwnd) -and [int]$now.w -ge 300 -and [int]$now.h -ge 250)
+  }
+  if ($ok) {
+    if (-not $Quiet) { Log '  已把 QQ 主面板从托盘唤出' }
+    # 刚显出来的窗口要有时间完成一次绘制，否则紧接着的截图/OCR 可能拿到空白
+    Start-Sleep -Milliseconds 600
+    return $true
+  }
+  if (-not $Quiet) { Log ('  ⚠️ 唤出失败：窗口存在但仍不可见/过小（hwnd={0} {1}x{2}）' -f $tray.hwnd, $tray.w, $tray.h) }
+  return $false
 }
 
 function Get-ScreenRows([int]$Left, [int]$Top, [int]$W, [int]$H, [string]$Tag) {
@@ -420,7 +682,8 @@ function Get-ScreenRows([int]$Left, [int]$Top, [int]$W, [int]$H, [string]$Tag) {
   $shot = Join-Path $shotDir ("qq-" + $Tag + ".png")
   $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
   $bmp.Dispose()
-  return [pscustomobject]@{ shot = $shot; rows = (Invoke-WxOcr -Path $shot -Scale $cfg.scale) }
+  $up = if ($cfg.PSObject.Properties['ocrUpscale']) { [double]$cfg.ocrUpscale } else { 2.0 }
+  return [pscustomobject]@{ shot = $shot; rows = (Invoke-WxOcr -Path $shot -Scale $cfg.scale -Upscale $up) }
 }
 
 function Get-StateMap([string]$file) {
@@ -440,21 +703,84 @@ function Save-StateMap($map, [string]$file) {
 }
 function Write-Record($rec, [string]$tag) {
   $file = Join-Path $spoolDir ('messages-{0}.jsonl' -f (Get-Date -Format 'yyyyMMdd'))
+  # 2026-11-23：**空正文一律不写**。空正文也能过下游 chars>=4 的闸（chars 其实是换行数），
+  #   然后被本地预筛当"非候选"丢掉 —— 等于消息静默丢失（实测 2026-10-25 起 214 条这样没了）。
+  #   宁可这一轮少一条，也要在日志里留下证据，方便立刻发现合并又坏了。
+  $bodyChk = [string]($rec['text'])
+  $nlChk = $bodyChk.IndexOf("`n")
+  if ($nlChk -ge 0) { $bodyChk = $bodyChk.Substring($nlChk + 1) }
+  if ([string]::IsNullOrWhiteSpace($bodyChk)) {
+    Log ("  ⚠️ 拒绝写空正文记录：" + [string]($rec['chat']) + "（正文 0 字）")
+    return $false
+  }
   # 同 采集器.ps1：Add-Content -Encoding UTF8 新建文件会带 BOM → 插件首行 JSON.parse 失败 → 丢记录。
   $line = ($rec | ConvertTo-Json -Depth 8 -Compress)
   [System.IO.File]::AppendAllText($file, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+  return $true
+}
+
+function Write-QqAbortRecords([switch]$Peek) {
+  # 2026-11-24：本轮被"环境跳过 / 崩溃"提前打断时，把**已经确认**的记录照常落盘。
+  #   以前写出动作只在 Invoke-QqMaaPass 末尾，异常一抛就全丢 —— 实测 11-24 16:12 那轮读了
+  #   示例群B 3245 字、示例学校新闻 3852 字、示例群I 2721 字…最后因为一次"滚轮点被遮挡"整轮作废，
+  #   spool 里一条没写（要重新采一轮才能补回来，而 QQ 常常又收进托盘了）。
+  #   记录在读取时就已验证过身份（头部白名单）与正文，所以中途打断也不影响它们的正确性。
+  #   ⚠️ 2026-11-28 修正：**主要来源是 $script:QqPendingRecords**。
+  #   采集循环里读到的记录都先攒在那个变量里（嵌套函数不能直接 append 外层数组），
+  #   要到最后（Invoke-QqMaaPass 末尾）才折进 $records。所以只刷 $script:QqAbortRecs 是空的
+  #   —— 实测 11-28 23:08 那轮读了 示例群B 3316 字、示例群I 648 字、示例部门 466 字，
+  #   被打断时一条没写（日志里连"照常写出"都没有）。两边都要收。
+  $recs = @(@($script:QqAbortRecs) + @($script:QqPendingRecords) | Where-Object { $null -ne $_ })
+  $st = $script:QqAbortState
+  $script:QqAbortRecs = $null
+  $script:QqPendingRecords = @()
+  $script:QqAbortState = $null
+  if ($recs.Count -eq 0) { return 0 }
+  if ($Peek) { Log ("（-Peek：本轮提前中止；本来会写 {0} 条）" -f $recs.Count); return 0 }
+  $n = 0
+  foreach ($r in $recs) {
+    try { if (Write-Record $r) { $n++ } } catch { Log ('  写记录失败：' + $_.Exception.Message) }
+  }
+  if ($st -and $st.Count -gt 0) {
+    try {
+      $map = Get-StateMap $stateFile
+      foreach ($k in $st.Keys) { $map[$k] = $st[$k] }
+      Save-StateMap $map $stateFile
+    } catch { Log ('  保存去重状态失败：' + $_.Exception.Message) }
+  }
+  Log ("本轮虽提前中止，但已确认的内容照常写出 {0} 条（不丢）" -f $n)
+  return $n
 }
 
 # ============ MaaFramework 后台模式 ============
 function Invoke-QqMaaPass {
   $script:MaaFailed = $true
   $script:QqWheelObstructed = $false
+  # 2026-12-28：聊天正文 OCR 放大倍数（列表不放大，避免整轮变慢）
+  $script:QqChatUpscale = if ($cfg.PSObject.Properties['ocrUpscale']) { [double]$cfg.ocrUpscale } else { 2.0 }
   if (-not (Test-Path -LiteralPath (Join-Path $maaDir 'qqread.ps1'))) {
     Log ("跳过：找不到 Maa 封装（" + $maaDir + "）"); return 0
   }
   . (Join-Path $maaDir 'maacap.ps1')
   . (Join-Path $maaDir 'qqwin.ps1')
   . (Join-Path $maaDir 'qqread.ps1')
+
+  # 2026-12-28：点开会话 / 读当前会话前，先把聊天滚到最底部。
+  #   新锚点存的是"最新边界"；如果聊天停在历史中间，锚点在下方、往上翻永远碰不到 → 白翻 40 屏。
+  function Move-QqChatToBottom {
+    param([int]$Notches = 40, [int]$SettleMs = 300)
+    try {
+      if (-not (Test-QqWheelAllowedWithFront -Area 'chat')) { return $false }
+      [void](Invoke-QqChatWheel -Ctx $ctx -Notches $Notches -SettleMs $SettleMs)
+      Start-Sleep -Milliseconds 250
+      return $true
+    } catch {
+      Log ('  [warn] 滚到聊天底部失败：' + $_.Exception.Message)
+      return $false
+    } finally {
+      try { Restore-QqFront } catch { }
+    }
+  }
 
   $ctx = $null
   # ⚠️ 2026-10-15 深夜修（外部复测 2136 版抓的）：Start-QqRead 在 Maa 加载失败（如缺 VC++ 运行库）时
@@ -493,7 +819,7 @@ function Invoke-QqMaaPass {
       try {
         $vm = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1
         if ($vm -and $vm.CurrentHorizontalResolution) { $scr = [int]$vm.CurrentHorizontalResolution }
-      } catch { }
+      } catch { Log ('  [warn] 屏幕宽度探测失败，用默认 1920：' + $_.Exception.Message) }
       $offSaved = Move-QqOffscreen -Hwnd $ctx.win.hwnd -ScreenWidth $scr
       if ($offSaved) {
         Save-QqMoveState -Saved $offSaved
@@ -534,7 +860,7 @@ function Invoke-QqMaaPass {
       try {
         $sPre = Get-QqShot -Ctx $ctx -Path (Join-Path $shotDir 'qq-pre-maa.png')
         $preRows = @($sPre.rows); $preW = [double]$ctx.captureW; $preH = [double]$ctx.captureH; $preSrc = '抓图'
-      } catch { }
+      } catch { Log ('  [warn] 预检截图失败：' + $_.Exception.Message) }
       $scanPre = {
         param($rows, $hgt)
         $bk = $null; $asst = $null
@@ -589,87 +915,111 @@ function Invoke-QqMaaPass {
       }
     }
 
-    $toTop = if ($cfg.PSObject.Properties['normalizeListToTop']) { [bool]$cfg.normalizeListToTop } else { $true }
-    $topNotches = [int]$(if ($cfg.topNotches) { $cfg.topNotches } else { 18 })
-
-    # 2026-11-06：滚动点被别的前台窗口盖住时的兜底 —— **临时把 QQ 提到 z 序最前 → 滚到顶 → 复原 z 序**。
-    #   为什么需要：截图/点击都是后台的（Maa PrintWindow + SendMessage），唯独滚轮只能是真实输入，
-    #   而 Windows 把 WM_MOUSEWHEEL 发给"光标下那个窗口" → 被盖住就只能滚到别人身上。
-    #   怎么判断"到顶"：**内容签名不再变化**（滚一屏后 OCR 文本一模一样 = 到顶）。
-    #     QQ 没有微信那种"顶行被切"的稳定特征（实测：滚动后首行 y=124、在顶部 y=141，
-    #     行高 10 vs 13，区分度不够），所以用签名法，不猜几何。
-    #   全程 SWP_NOACTIVATE，不抢焦点；QQ 在最前停留约 0.2~0.5 秒后回到原 z 位置。
-    function Get-QqListSignature($Ctx, [string]$Tag) {
-      $s = Get-QqShot -Ctx $Ctx -Path (Join-Path $shotDir ("qq-sig-{0}.png" -f $Tag))
-      return (@($s.rows | Where-Object { $_.x -lt ([double]$Ctx.captureW * 0.42) } | Sort-Object y |
-          ForEach-Object { [string]$_.text }) -join '|')
+    # 「被遮 → 临时置顶 → 再试一次」（2026-11-17）。只在第一次失败时置顶，避免反复抖动。
+    # 置顶后**不自动还原**：调用方滚完要显式 Restore-QqFront（入口层还有兜底）。
+    function Test-QqWheelAllowedWithFront {
+      param([string]$Area = 'list')
+      if (Test-QqWheelAllowed -Area $Area) { return $true }
+      if ($script:QqFrontState) { return [bool](Test-QqWheelAllowed -Area $Area) }
+      Log ('  {0} 区滚轮点被遮挡 → 临时把 QQ 提到最前再试（滚完立刻还原）' -f $Area)
+      $null = Enter-QqTempFront -Ctx $ctx
+      return [bool](Test-QqWheelAllowed -Area $Area)
     }
 
     function Invoke-QqTopmostToTop {
       param($Ctx, [int]$MaxRounds = 8, [int]$StepNotches = 6)
       $h = $Ctx.win.hwnd
       $wasTop = [WxNative]::IsTopmost($h)
-      # 复原锚点：沿 z 序往上找到「第一个不属于 QQ 的窗口」。
-      #   不能直接用 ZPrev —— 实测它返回的是 QQ 自己的附属窗口（0x2058C），
-      #   把 QQ 放到它下面 QQ 仍然压着别人（复原失败、QQ 一直留在最前）。
-      $pidOwn = [uint32]0
-      [void][WxNative]::GetWindowThreadProcessId($h, [ref]$pidOwn)
+      $pidOwn = [uint32]0; [void][WxNative]::GetWindowThreadProcessId($h,[ref]$pidOwn)
       $anchor = [IntPtr]::Zero; $cur = [WxNative]::ZPrev($h); $guard = 0
       while ($cur -ne [IntPtr]::Zero -and $guard -lt 40) {
-        $p2 = [uint32]0; [void][WxNative]::GetWindowThreadProcessId($cur, [ref]$p2)
-        $guard++
-        if ($p2 -ne $pidOwn) { $anchor = $cur; break }
-        $cur = [WxNative]::ZPrev($cur)
+        $p2=[uint32]0; [void][WxNative]::GetWindowThreadProcessId($cur,[ref]$p2); $guard++
+        if($p2 -ne $pidOwn){$anchor=$cur;break}; $cur=[WxNative]::ZPrev($cur)
       }
-      $SWP = 0x1 -bor 0x2 -bor 0x10          # NOSIZE | NOMOVE | NOACTIVATE
+      $SWP=0x1 -bor 0x2 -bor 0x10
       try {
-        [void][WxNative]::SetWindowPos($h, [IntPtr]::new(-1), 0, 0, 0, 0, $SWP)   # HWND_TOPMOST
-        Start-Sleep -Milliseconds 180
-        # 置顶后重新找一个"归 QQ"的滚动点；仍不行说明还有别的置顶窗口压着 → 放弃
-        try { [void](Get-QqListScreenPoint -Ctx $Ctx) } catch { return [pscustomobject]@{ ok = $false; rounds = 0; moved = $false } }
-        $prevSig = ''; $rounds = 0
-        for ($i = 0; $i -lt $MaxRounds; $i++) {
-          $sig = Get-QqListSignature -Ctx $Ctx -Tag ("tt{0}" -f $i)
-          if ($i -gt 0 -and $sig -eq $prevSig) { break }      # 再滚也不变 → 已到顶
-          $prevSig = $sig
-          [void](Invoke-QqWheel -Ctx $Ctx -Notches (-1 * $StepNotches) -SettleMs 550)
-          $rounds++
+        [void][WxNative]::SetWindowPos($h,[IntPtr]::new(-1),0,0,0,0,$SWP); Start-Sleep -Milliseconds 180
+        try { [void](Get-QqListScreenPoint -Ctx $Ctx) } catch { return [pscustomobject]@{ok=$false;rounds=0;moved=$false;atTop=$false;reason=$_.Exception.Message} }
+        $prevSig=''; $rounds=0; $atTop=$false
+        for($i=0;$i -lt $MaxRounds;$i++) {
+          $sig=Get-QqListSignature -Ctx $Ctx -Tag ("top-{0}" -f $i) -XFrom ([double]$cfg.sessionXFrom) -XTo ([double]$cfg.sessionXTo)
+          if (Get-QqListResetDecision -Previous $prevSig -Current $sig) { $atTop=$true; break }
+          if ([string]::IsNullOrWhiteSpace($sig)) { return [pscustomobject]@{ok=$false;rounds=$rounds;moved=($rounds -gt 0);atTop=$false;reason='OCR list signature empty'} }
+          $prevSig=$sig
+          try { [void](Invoke-QqWheel -Ctx $Ctx -Notches (-$StepNotches) -SettleMs 500); $rounds++ }
+          catch { return [pscustomobject]@{ok=$false;rounds=$rounds;moved=($rounds -gt 0);atTop=$false;reason=$_.Exception.Message} }
         }
-        return [pscustomobject]@{ ok = $true; rounds = $rounds; moved = ($rounds -gt 0) }
+        if(-not $atTop){
+          $finalSig=Get-QqListSignature -Ctx $Ctx -Tag 'top-final' -XFrom ([double]$cfg.sessionXFrom) -XTo ([double]$cfg.sessionXTo)
+          $atTop=Get-QqListResetDecision -Previous $prevSig -Current $finalSig
+        }
+        return [pscustomobject]@{ok=$atTop;rounds=$rounds;moved=($rounds -gt 0);atTop=$atTop;reason=$(if($atTop){'signature-stable'}else{'signature-still-changing'})}
       } finally {
-        if (-not $wasTop) {
-          [void][WxNative]::SetWindowPos($h, [IntPtr]::new(-2), 0, 0, 0, 0, $SWP)  # HWND_NOTOPMOST
-          if ($anchor -ne [IntPtr]::Zero) {
-            # 放回"原来压在它上面的那个（非 QQ）窗口"下面 → 恢复原 z 序
-            [void][WxNative]::SetWindowPos($h, $anchor, 0, 0, 0, 0, $SWP)
-          }
+        if(-not $wasTop){
+          [void][WxNative]::SetWindowPos($h,[IntPtr]::new(-2),0,0,0,0,$SWP)
+          if($anchor -ne [IntPtr]::Zero){[void][WxNative]::SetWindowPos($h,$anchor,0,0,0,0,$SWP)}
         }
       }
     }
 
-    if ($toTop -and -not ($NoAutoClick -or $ReadOpen) -and -not $preBackRow -and -not $preAsstRow) {
-      if (Test-QqWheelAllowed) {
-        [void](Invoke-QqWheel -Ctx $ctx -Notches (-$topNotches) -SettleMs 500)
-        Log ("  已把会话列表滚到顶部（向上 {0} 格，未抢焦点）" -f $topNotches)
+    $toTop = if ($cfg.PSObject.Properties['normalizeListToTop']) { [bool]$cfg.normalizeListToTop } else { $true }
+    $listModePre = (-not $NoAutoClick -and -not $ReadOpen)
+    $script:QqListReady = -not ($listModePre -and -not $toTop)
+    if ($listModePre -and -not $toTop) { Log '  [列表失步] normalizeListToTop=false，列表位置未知；禁止按列表行点击' }
+    if ($toTop -and $listModePre -and -not $preBackRow -and -not $preAsstRow) {
+      $maxTopRounds = if ($cfg.PSObject.Properties['listToTopRounds']) { [int]$cfg.listToTopRounds } else { 8 }
+      $topmostEnabled = -not ($cfg.PSObject.Properties['topmostScroll'] -and $cfg.topmostScroll -eq $false)
+      $normalAllowed = [bool](Test-QqWheelAllowed)
+      $method = if ($normalAllowed) { 'normal-signature' } elseif ($topmostEnabled) { 'topmost-signature' } else { 'blocked' }
+      $atTop=$false; $rounds=0; $failedReason=''; $prevSig=''
+      if ($method -eq 'blocked') {
+        $script:QqListReady=$false
+        Log '  [列表失步] 滚动点被遮挡且 topmostScroll 已关闭；本轮不按列表行点击'
+      } elseif ($method -eq 'topmost-signature') {
+        $reset=Invoke-QqTopmostToTop -Ctx $ctx -MaxRounds $maxTopRounds -StepNotches 6
+        $atTop=[bool]($reset -and $reset.ok -and $reset.atTop)
+        if($reset){$rounds=[int]$reset.rounds;$failedReason=[string]$reset.reason}else{$failedReason='临时置顶签名归位无结果'}
       } else {
-        $topmostOn = -not ($cfg.PSObject.Properties['topmostScroll'] -and $cfg.topmostScroll -eq $false)
-        if ($topmostOn) {
+        for($i=0;$i -lt $maxTopRounds;$i++) {
           try {
-            Log '  滚动点被遮挡 → 临时置顶后再滚（不抢焦点，滚完复原 z 序）'
-            $tt = Invoke-QqTopmostToTop -Ctx $ctx
-            if ($tt.ok) {
-              # 置顶兜底成功 = 这一轮**确实滚到了**，不能再标成"环境跳过"（否则覆盖 7/7 也是黄灯）
-              $script:QqWheelObstructed = $false
-              Log ("  已滚到顶部（临时置顶，{0} 轮，z 序已复原）" -f $tt.rounds)
+            $sig=Get-QqListSignature -Ctx $ctx -Tag ("normal-{0}" -f $i)
+            if ([string]::IsNullOrWhiteSpace($sig)) { $failedReason='OCR 列表签名为空'; break }
+            if (Get-QqListResetDecision -Previous $prevSig -Current $sig) { $atTop=$true; break }
+            $prevSig=$sig
+            try { [void](Invoke-QqWheel -Ctx $ctx -Notches -5 -SettleMs 550); $rounds++ }
+            catch {
+              $failedReason=$_.Exception.Message
+              if($topmostEnabled) {
+                Log '  普通滚动中途被遮挡 → 切换一次临时置顶完整签名归位'
+                $method='topmost-signature'
+                $reset=Invoke-QqTopmostToTop -Ctx $ctx -MaxRounds ([Math]::Max(1,$maxTopRounds-$i)) -StepNotches 6
+                $atTop=[bool]($reset -and $reset.ok -and $reset.atTop)
+                if($reset){$rounds += [int]$reset.rounds;$failedReason=[string]$reset.reason}
+              }
+              break
             }
-            else { Log '  临时置顶后滚动点仍不归 QQ（可能有别的置顶窗口）→ 放弃滚动' }
-          } catch { Log ('  临时置顶滚动失败：' + $_.Exception.Message) }
-        } else {
-          Log '  列表滚动点被别的窗口遮住 → 跳过"滚到列表顶部"，只读当前可见屏'
+          } catch { $failedReason=$_.Exception.Message; break }
+        }
+        if(-not $atTop -and -not $failedReason -and $rounds -ge $maxTopRounds){
+          $finalSig=Get-QqListSignature -Ctx $ctx -Tag 'normal-final'
+          $atTop=Get-QqListResetDecision -Previous $prevSig -Current $finalSig
         }
       }
+      if ($atTop) {
+        $script:QqWheelObstructed=$false
+        Log ("  列表归位：method={0} rounds={1} atTop=True" -f $method,$rounds)
+      } else {
+        $script:QqListReady=$false
+        if (-not $failedReason) { $failedReason='签名在滚动上限内仍变化' }
+        Log ("  [列表失步] method={0} rounds={1} atTop=False reason={2}；本轮不按列表行点击" -f $method,$rounds,$failedReason)
+      }
+    } elseif ($listModePre -and ($preBackRow -or $preAsstRow)) {
+      $script:QqListReady=$false
+      Log '  [列表状态] 预检发现返回/群助手标记；不滚列表、不点列表候选'
     }
 
+    # 2026-12-28：读当前打开的会话前，先把它滚到底（上次可能停在历史中间）
+    [void](Move-QqChatToBottom)
     $listShot = Get-QqShot -Ctx $ctx -Path (Join-Path $shotDir 'qq-maa-list.png')
     $view0 = Get-QqChatView -Ctx $ctx -Rows $listShot.rows
 
@@ -693,6 +1043,7 @@ function Invoke-QqMaaPass {
     $maxRows = [int]$(if ($cfg.autoReadMaxRows) { $cfg.autoReadMaxRows } else { 12 })
     $auto = Get-QqGridAuto -Ctx $ctx -Rows $listShot.rows -Whitelist $wl -MaxRows $maxRows
     $rowsAll = $auto.rows
+    $script:QqInitialChatView = $view0
     $script:QqPitch = $auto.pitch
     $script:QqFirstY = $auto.first
     $nameOffset = $auto.offset
@@ -700,6 +1051,8 @@ function Invoke-QqMaaPass {
     $wlVisible = @($wl | Where-Object { $g = $_; @($rowsAll | Where-Object { Test-QqPrefix -name $_.name -pattern $g }).Count -gt 0 })
     $curIsWl = $false
     foreach ($g in $wl) { if (Test-QqHeaderExact -Name $view0.header -Pattern $g) { $curIsWl = $true } }
+    $script:QqInitialChatView = $view0
+    $script:QqCurrentHeader = [string]$view0.header
     Log ("当前打开='" + $view0.header + "'｜列表行 " + $rowsAll.Count + "｜列表里可见白名单群 " + $wlVisible.Count + " 个（" + ($wlVisible -join '、') + "）")
     # 界面漂了（例如误点进"群助手"子列表）→ 尝试返回，**并且验证是否真的回去了**
     #
@@ -793,6 +1146,8 @@ function Invoke-QqMaaPass {
         } else {
           Start-Sleep -Milliseconds 1600
         }
+        # 2026-12-28：从子列表返回后，当前会话也可能停在历史中间 → 先滚到底
+        [void](Move-QqChatToBottom)
         $listShot = Get-QqShot -Ctx $ctx -Path (Join-Path $shotDir 'qq-maa-list.png')
         $view0 = Get-QqChatView -Ctx $ctx -Rows $listShot.rows
         $auto2 = Get-QqGridAuto -Ctx $ctx -Rows $listShot.rows -Whitelist $wl -MaxRows $maxRows
@@ -816,6 +1171,49 @@ function Invoke-QqMaaPass {
               $(if ($recovered) { '成功' } else { '**未见效**' }), $view0.header, $rowsAll.Count, $wlVisible.Count))
         if (-not $recovered) {
           Log '  点击未见效 → 这个位置不是返回键（或该面板要别的方式切回）；本轮跳过。请核对 config-qq.json 的 qqBackAssistant.backXRatio / clickYRatio'
+        } else {
+          # 返回验证成功后，预检标记已过期；重新归位列表，否则后面的滚动/点击保护会把正常列表误当群助手子列表。
+          $preBackRow = $null; $preAsstRow = $null
+          $script:QqListReady = $true
+          $returnTopMax = if ($cfg.PSObject.Properties['listToTopRounds']) { [int]$cfg.listToTopRounds } else { 8 }
+          $returnAtTop = $false; $returnPrevSig = ''; $returnRounds = 0
+          try {
+            if (Test-QqWheelAllowed) {
+              for ($ri=0; $ri -lt $returnTopMax; $ri++) {
+                $rsig = Get-QqListSignature -Ctx $ctx -Tag ("after-return-{0}" -f $ri)
+                if ([string]::IsNullOrWhiteSpace($rsig)) { break }
+                if (Get-QqListResetDecision -Previous $returnPrevSig -Current $rsig) { $returnAtTop=$true; break }
+                $returnPrevSig=$rsig
+                [void](Invoke-QqWheel -Ctx $ctx -Notches -5 -SettleMs 550); $returnRounds++
+              }
+              if (-not $returnAtTop -and $returnPrevSig) {
+                $rfinal = Get-QqListSignature -Ctx $ctx -Tag 'after-return-final'
+                $returnAtTop = Get-QqListResetDecision -Previous $returnPrevSig -Current $rfinal
+              }
+            } else {
+              $topmostOnReturn = -not ($cfg.PSObject.Properties['topmostScroll'] -and $cfg.topmostScroll -eq $false)
+              if ($topmostOnReturn) {
+                Log '  返回后普通滚轮点被遮挡 → 切换临时置顶归位'
+                $returnTopmost = Invoke-QqTopmostToTop -Ctx $ctx -MaxRounds $returnTopMax -StepNotches 6
+                $returnAtTop = [bool]($returnTopmost -and $returnTopmost.ok -and $returnTopmost.atTop)
+                if ($returnTopmost) { $returnRounds += [int]$returnTopmost.rounds }
+                Log ("  返回后切换临时置顶归位：ok={0} rounds={1}" -f $returnAtTop, $(if($returnTopmost){$returnTopmost.rounds}else{0}))
+              }
+            }
+          } catch {
+            Log ('  返回后普通滚轮归位失败：' + $_.Exception.Message)
+            $topmostOnReturn = -not ($cfg.PSObject.Properties['topmostScroll'] -and $cfg.topmostScroll -eq $false)
+            if ($topmostOnReturn) {
+              try {
+                $returnTopmost = Invoke-QqTopmostToTop -Ctx $ctx -MaxRounds $returnTopMax -StepNotches 6
+                $returnAtTop = [bool]($returnTopmost -and $returnTopmost.ok -and $returnTopmost.atTop)
+                if ($returnTopmost) { $returnRounds += [int]$returnTopmost.rounds }
+                Log ("  返回后切换临时置顶归位：ok={0} rounds={1}" -f $returnAtTop, $(if($returnTopmost){$returnTopmost.rounds}else{0}))
+              } catch { Log ('  返回后临时置顶归位失败：' + $_.Exception.Message) }
+            }
+          }
+          if ($returnAtTop) { $script:QqWheelObstructed=$false; Log ("  返回后列表已归位（滚轮 {0} 次），恢复滚动搜索" -f $returnRounds) }
+          else { $script:QqListReady=$false; Log '  返回成功但列表归位未确认；本轮禁止按列表行点击' }
         }
       } else {
         Log '  （没读到"返回"、上部也没有「群助手」标记、行数也不异常 → 不作自动点击）'
@@ -828,8 +1226,15 @@ function Invoke-QqMaaPass {
     }
 
     $state = Get-StateMap $stateFile
-    $records = @()
+    # 2026-11-24：本轮已确认的记录**先攒在脚本作用域**。
+    #   原因：采集途中如果滚轮候选点被遮挡，会抛 INPUT_TARGET_LOST → 整轮按"环境跳过"退出，
+    #   而写出动作在函数末尾 → **已经读到的群全被丢掉**（实测 16:12 那轮读了 示例群B/示例学校新闻/示例群I…
+    #   一共上万字，最后因为一次遮挡全部作废，spool 里一条没写）。攒在脚本作用域后，
+    #   入口的 catch 可以把已确认的内容照常落盘（见 Write-QqAbortRecords）。
+    $records = New-Object System.Collections.ArrayList
     $newState = @{}
+    $script:QqAbortRecs = $records
+    $script:QqAbortState = $newState
     $foundGroups = @{}
     $md5 = [System.Security.Cryptography.MD5]::Create()
 
@@ -842,27 +1247,61 @@ function Invoke-QqMaaPass {
       if ($state.ContainsKey(('maa|' + $hit0)) -and $state[('maa|' + $hit0)] -eq $h0) {
         Log ("（已打开：" + $hit0 + " 内容没变化）")
       } elseif ($view0.chars -ge 4) {
-        # 群名清理：头部可能被 OCR 读成预览行（实测"示例学校新闻栏目编导莹钍：剧场票“．"），
-        # 带冒号或过长时改用白名单词。⚠️ 冒号判断用**原始串**（Norm 会把标点删掉）。
-        $name0 = [string]$view0.header
-        $n0 = Norm $name0
-        if ($n0.Length -lt 2 -or $name0.Contains('：') -or $name0.Contains(':') -or $n0.Length -gt 24) { $name0 = $hit0 }
-        # R6（2026-10-27）：当前打开的这个群也带结构化发送时间（最旧那条时间戳）
-        $times0 = Get-ChatTimesFromLines -Lines @($view0.lines) -Now (Get-PassNow)
-        $sendIso0 = if ($times0.oldest) { $times0.oldest.ToString('o') } else { $null }
-        $records += [ordered]@{
-          kind = 'chat'; ts = (Get-Date).ToString('o'); source = 'qq-maa'
-          chat = $name0; expected = $hit0; verified = $true; changed = $true
-          sendTime = $sendIso0
-          text = ($name0 + "`n" + $view0.text)
-          lines = @($view0.lines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = $_.text } })
+        # 2026-12-28：这里和 Add-QqResult 走同一套去重/规则，避免「当前已打开」这条路绕过模糊去重：
+        #   实测 16:09 的收尾轮只读当前群，旧 OCR 抖动内容被又写了一条进 spool。
+        $fuzzySkip0 = $false
+        $lineKey0 = 'lastLines|' + $hit0
+        $prevLinesRaw0 = ''
+        if ($newState.ContainsKey($lineKey0)) { $prevLinesRaw0 = [string]$newState[$lineKey0] }
+        elseif ($state.ContainsKey($lineKey0)) { $prevLinesRaw0 = [string]$state[$lineKey0] }
+        $allCur0 = @()
+        foreach ($ln00 in ($view0.text -split "`n")) { $nn0 = Norm $ln00; if ($nn0.Length -ge 4) { $allCur0 += $nn0 } }
+        $allCur0 = @($allCur0 | Select-Object -Unique)
+        $curLines0 = if ($allCur0.Count -gt 80) { @($allCur0[($allCur0.Count - 80)..($allCur0.Count - 1)]) } else { $allCur0 }
+        if ($prevLinesRaw0 -and $curLines0.Count -gt 0) {
+          $prevLines0 = @($prevLinesRaw0 -split "`n" | Where-Object { $_ })
+          $newLineCount0 = 0
+          foreach ($cl0 in $curLines0) {
+            $matched0 = $false
+            foreach ($pl0 in $prevLines0) {
+              $minLen0 = [Math]::Min($cl0.Length, $pl0.Length)
+              if ([Math]::Abs($cl0.Length - $pl0.Length) -gt [Math]::Max(1, [int][Math]::Floor($minLen0 * 0.2))) { continue }
+              if (Test-ChatTextSimilar -A $cl0 -B $pl0 -MinRatio 0.8) { $matched0 = $true; break }
+            }
+            if (-not $matched0) { $newLineCount0++ }
+          }
+          if ($newLineCount0 -eq 0) {
+            Log ("  {0} 内容没变化（模糊去重：OCR 抖动，{1} 行都与上轮相似），跳过" -f $hit0, $curLines0.Count)
+            $newState[$lineKey0] = ($curLines0 -join "`n")
+            $fuzzySkip0 = $true
+          } else {
+            Log ("  {0} 有 {1} 行新内容（模糊去重）" -f $hit0, $newLineCount0)
+          }
         }
-        # 2026-10-26：与正文过滤统一走 Test-BroadcastKeyword（内置"告知所有人"全套词 + OCR 容错）
-        if ($rule0.mode -ne 'all' -and -not (Test-BroadcastKeyword -Text $view0.text -ExtraKeywords $rule0.keywords)) {
-          Log ("当前打开的 " + $hit0 + " 按规则只采[{0}]，本条没命中 → 不收" -f ($rule0.keywords -join '/'))
-        } else {
-          $newState[('maa|' + $hit0)] = $h0
-          Log ("当前打开的白名单群：" + $hit0 + " → 收下 " + $view0.chars + " 字")
+        if (-not $fuzzySkip0) {
+          # 2026-10-26：与正文过滤统一走 Test-BroadcastKeyword（内置"告知所有人"全套词 + OCR 容错）
+          if ($rule0.mode -ne 'all' -and -not (Test-BroadcastKeyword -Text $view0.text -ExtraKeywords $rule0.keywords)) {
+            Log ("当前打开的 " + $hit0 + " 按规则只采[{0}]，本条没命中 → 不收" -f ($rule0.keywords -join '/'))
+          } else {
+            # 群名清理：头部可能被 OCR 读成预览行（实测"示例学校新闻栏目编导莹钍：剧场票“．"），
+            # 带冒号或过长时改用白名单词。⚠️ 冒号判断用**原始串**（Norm 会把标点删掉）。
+            $name0 = [string]$view0.header
+            $n0 = Norm $name0
+            if ($n0.Length -lt 2 -or $name0.Contains('：') -or $name0.Contains(':') -or $n0.Length -gt 24) { $name0 = $hit0 }
+            # R6（2026-10-27）：当前打开的这个群也带结构化发送时间（最旧那条时间戳）
+            $times0 = Get-ChatTimesFromLines -Lines @($view0.lines) -Now (Get-PassNow)
+            $sendIso0 = if ($times0.oldest) { $times0.oldest.ToString('o') } else { $null }
+            [void]$records.Add([ordered]@{
+              kind = 'chat'; ts = (Get-Date).ToString('o'); source = 'qq-maa'
+              chat = $name0; expected = $hit0; verified = $true; changed = $true
+              sendTime = $sendIso0
+              text = ($name0 + "`n" + $view0.text)
+              lines = @($view0.lines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = (Format-OcrText ([string]$_.text)) } })
+            })
+            $newState[('maa|' + $hit0)] = $h0
+            if ($curLines0.Count -gt 0) { $newState[$lineKey0] = ($curLines0 -join "`n") }
+            Log ("当前打开的白名单群：" + $hit0 + " → 收下 " + $view0.chars + " 字")
+          }
         }
       }
       if ($hit0 -and $view0.chars -ge 4) {
@@ -943,22 +1382,109 @@ function Invoke-QqMaaPass {
       #      外层数组不会被更新（实测：日志说"收下"，spool 却一行没写）。收记录/写状态一律在调用方做。
       function Read-QqTarget {
         param($Target, $Settle)
+        if ($script:QqStopScreenOnClickNoChange) {
+          Log ("  [点击停止] 前一候选「{0}」点击后界面未切换；不再点击后续候选" -f $Target.name)
+          return [pscustomobject]@{ hit=$null; text=''; header=''; chars=0; lines=@(); rowName=([string]$Target.name); noStateChange=$true; clicked=$false }
+        }
+        # 当前群已打开时不要再点它：QQ 对已选中会话重点击会把聊天区取消选中变空。
+        $headerBeforeClick = [string]$script:QqCurrentHeader
+        # 当前能确认的白名单聊天先保护住；若列表归位失败，只能继续读这一个已打开群，不能依赖任何列表坐标。
+        $listReadyForClick = ($script:QqListReady -or $NoAutoClick -or $ReadOpen)
+        if (-not $listReadyForClick) {
+          $currentHit = ''
+          if ($headerBeforeClick) { foreach ($knownGroup in $wl) { if (Test-QqHeaderExact -Name $headerBeforeClick -Pattern $knownGroup) { $currentHit=$knownGroup; break } } }
+          if ($currentHit) {
+            $currentView = $script:QqInitialChatView
+            if ($currentView -and $currentView.chars -ge 4) {
+              Log ("  [列表失步] 不点列表行；只复用当前已确认会话「{0}」" -f $currentHit)
+              return [pscustomobject]@{ hit=$currentHit; text=$currentView.text; header=$currentView.header; chars=$currentView.chars; lines=$currentView.lines; rowName=([string]$Target.name); sameCurrentChat=$true; noStateChange=$false; clicked=$false }
+            }
+          }
+          Log ("  [列表失步] 候选「{0}」拒绝点击：归位未确认且当前会话身份不明" -f $Target.name)
+          return [pscustomobject]@{ hit=$null; text=''; header=''; chars=0; lines=@(); rowName=([string]$Target.name); listDesync=$true; clicked=$false }
+        }
+        $sameCanonical = $false
+        if ($headerBeforeClick) {
+          # 2026-12-28：原来只要“当前标题”和“候选行名”同时命中任一白名单词就算同群 →
+          #   短词「示例部门」会把「示例部门·示例群C（153）」和「26示例部门小组（5）」误判成同一个群，
+          #   真正的示例部门群被跳过、整轮漏采（16:35 轮 5/6）。改成先取稳定标识（最长命中），
+          #   再按逻辑群归并（<示例群号> 那组别名仍算同群），两者一致才视为当前群。
+          $curStableCmp = Get-ChatStableKey -Name $headerBeforeClick -Whitelist @($wl)
+          $tgtStableCmp = Get-ChatStableKey -Name ([string]$Target.name) -Whitelist @($wl)
+          if ($curStableCmp -and $tgtStableCmp) {
+            $curLogiCmp = Get-QqLogicalKey -Alias $curStableCmp -Groups $coverageGroups
+            $tgtLogiCmp = Get-QqLogicalKey -Alias $tgtStableCmp -Groups $coverageGroups
+            if ((Norm ([string]$curLogiCmp)) -eq (Norm ([string]$tgtLogiCmp))) { $sameCanonical = $true }
+          }
+        }
+        $initialDecision = Get-QqClickStateDecision -AlreadySameChat $sameCanonical -ListReady $true -OldWasWhitelisted ([bool]$headerBeforeClick) -OldHeader $headerBeforeClick -NewHeader '' -StableCount 0 -HeaderValid $false -Attempt 1
+        if ($initialDecision -eq 'SameChat') {
+          Log ("  候选「{0}」与当前已打开标题「{1}」属于同一逻辑群 → 不重复点击" -f $Target.name,$headerBeforeClick)
+          return [pscustomobject]@{ hit=$null; text=''; header=$headerBeforeClick; chars=0; lines=@(); rowName=([string]$Target.name); sameCurrentChat=$true; noStateChange=$false; clicked=$false }
+        }
+        $oldIsWhitelist = $false
+        if ($headerBeforeClick) { foreach ($oldGroup in $wl) { if (Test-QqHeaderExact -Name $headerBeforeClick -Pattern $oldGroup) { $oldIsWhitelist=$true; break } } }
         if (-not (Invoke-QqRowClick -Row ([pscustomobject]@{ index = $Target.index; y = $Target.y; clickX = $rowClickX }) -SettleMs $Settle)) {
           throw 'INPUT_TARGET_LOST: QQ 点击未完成，停止本轮'
         }
+        # 2026-12-28：点开后先滚到底，确保首屏是最新消息（否则新锚点在下方，永远碰不到）
+        [void](Move-QqChatToBottom)
+        # 点前状态哨兵：调用方会在每次点击前把当前已知标题写入 QqCurrentHeader。
+        # 若候选本身就是当前会话，前面已直接返回，不会重点击造成取消选中。
         $p2 = Join-Path $shotDir 'qq-maa-read.png'
+        $unchangedSnapshots = 0; $validSnapshotSeen = $false; $unchangedLimit = 2
+        $stateChecks = 0; $listSignatureBefore = ''
+        try { $listSignatureBefore = Get-QqListSignature -Ctx $ctx -Tag 'before-click' } catch { }
+        $stateChanged = $false
         # 2026-10-27 改：**轮询**等渲染（最多 4 次 ×700ms），不再"只重读一次"。
         #   真机踩到：点开「示例学校新闻」后连续两次读到空画面（标题认不出 + 正文 0 字）→ 整轮跳过这个群；
         #   而人工把该群调出来后同一处能读到 320 字。说明是渲染慢/抓到空帧，不是没内容。
         $s3 = $null; $v3 = $null; $tries = 0
         for ($try = 1; $try -le 4; $try++) {
           $tries = $try
-          $s3 = Get-QqShot -Ctx $ctx -Path $p2
+          $s3 = Get-QqShot -Ctx $ctx -Path $p2 -OcrUpscale $script:QqChatUpscale
           $v3 = Get-QqChatView -Ctx $ctx -Rows $s3.rows
-          if ($v3.chars -ge 4 -and -not [string]::IsNullOrWhiteSpace($v3.header)) { break }
+          $headerValid = ([bool]$s3.ok -and -not [string]::IsNullOrWhiteSpace($v3.header))
+          if ($headerValid -and $headerBeforeClick -and (Norm $v3.header) -eq (Norm $headerBeforeClick)) { $unchangedSnapshots++ } else { $unchangedSnapshots=0 }
+          $validSnapshotSeen = ($v3.chars -ge 4 -and $headerValid)
+          $stateChecks++
+          $sigChanged = $false
+          if ($listSignatureBefore) {
+            try { $sigChanged = ((Get-QqListSignature -Ctx $ctx -Tag ("after-click-{0}" -f $try)) -ne $listSignatureBefore) } catch { }
+          }
+          $decision = Get-QqClickStateDecision -AlreadySameChat $false -ListReady $true -OldWasWhitelisted $oldIsWhitelist -OldHeader $headerBeforeClick -NewHeader $v3.header -StableCount $unchangedSnapshots -HeaderValid ([bool]$headerValid) -Attempt $try -MaxAttempts 4
+          if ($decision -eq 'Continue') {
+            $stateChanged=$true
+            break
+          } elseif ($decision -eq 'StopUnchanged') {
+            # 2026-11-19：和 CHAT_RENDER_EMPTY 同样的道理 —— 如果这一行本来就"像预览行"，
+            #   点它不会切换会话是正常的，不该因此放弃整屏剩余候选。
+            $prevLikely = Test-QqCandidateLikelyPreview -Name ([string]$Target.name) -Guess ([string]$Target.guess) -Whitelist @($wl)
+            if ($prevLikely) {
+              Log ("  CLICK_NO_STATE_CHANGE_SKIP_CANDIDATE：候选「{0}」像预览行，点后标题没变属正常；只跳过它，继续读本屏其余候选" -f $Target.name)
+              return [pscustomobject]@{hit=$null;text='';header=$v3.header;chars=$v3.chars;lines=$v3.lines;rowName=([string]$Target.name);noStateChange=$true;stopScreen=$false;clicked=$true}
+            }
+            Log ("  CLICK_NO_STATE_CHANGE：候选「{0}」后 {1} 次截图标题仍是旧标题「{2}」，列表签名变化={3}；停止本屏后续点击" -f $Target.name,$unchangedSnapshots,$v3.header,$sigChanged)
+            $script:QqStopScreenOnClickNoChange=$true
+            return [pscustomobject]@{hit=$null;text='';header=$v3.header;chars=$v3.chars;lines=$v3.lines;rowName=([string]$Target.name);noStateChange=$true;clicked=$true}
+          } elseif ($decision -eq 'StopUnknown') {
+            $likelyPreview = Test-QqCandidateLikelyPreview -Name ([string]$Target.name) -Guess ([string]$Target.guess) -Whitelist @($wl)
+            $stopScreen = -not $likelyPreview
+            $class = if ($likelyPreview) { 'CHAT_RENDER_EMPTY_SKIP_CANDIDATE' } else { 'CHAT_RENDER_EMPTY' }
+            Log ("  {0}：候选「{1}」点击后 {2} 次截图仍无有效标题/正文；{3}" -f $class,$Target.name,$try,$(if($stopScreen){'停止本屏后续点击'}else{'只跳过此联系人/预览候选'}))
+            if($stopScreen){$script:QqStopScreenOnClickNoChange=$true}
+            return [pscustomobject]@{hit=$null;text='';header=[string]$v3.header;chars=[int]$v3.chars;lines=@($v3.lines);rowName=([string]$Target.name);noStateChange=$stopScreen;stopScreen=$stopScreen;stateUnknown=$true;renderEmpty=$true;clicked=$true}
+          }
           if ($try -lt 4) { Start-Sleep -Milliseconds 700 }
         }
         if ($tries -gt 1) { Log ('  读面板：重试 {0} 次后读到 正文 {1} 字 / 头部「{2}」' -f ($tries - 1), $v3.chars, $v3.header) }
+        if (-not $stateChanged) {
+          Log ("  CLICK_STATE_UNCONFIRMED：候选「{0}」未能确认界面已切换；停止本屏后续点击" -f $Target.name)
+          $script:QqStopScreenOnClickNoChange = $true
+          return [pscustomobject]@{ hit=$null; text=''; header=[string]$v3.header; chars=[int]$v3.chars; lines=@($v3.lines); rowName=([string]$Target.name); noStateChange=$true; stateUnknown=$true; clicked=$true }
+        }
+        # 状态确认成功后，以新标题更新哨兵；下一候选若为当前会话别名就不二次点击。
+        if ($headerValid) { $script:QqCurrentHeader = [string]$v3.header }
         # ---------- 往期记录（2026-10-19）：聊天区滚轮向上翻几屏 ----------
         # 与微信侧同一套合并算法；注意滚轮必须作用在**聊天区**（Invoke-QqWheel 是列表用的，别混用）。
         # 锚点（2026-10-19）：上一轮记录过的最旧 3 行，读到就停
@@ -971,17 +1497,28 @@ function Invoke-QqMaaPass {
         #   只比文本时，OCR 抖一两个字就永远命不中 → 白翻到硬上限 40 屏；时间判据不受 OCR 抖动影响。
         $qqAnchorRecs = @(Get-ChatAnchorRecords -AnchorFile $qqAnchorFile -Key $qqAnchorKey -Fuzzy $qqStable -Whitelist @($wl))
         $qqAnchors = @($qqAnchorRecs | ForEach-Object { $_.line })
-        # 锚点时间取**最旧**那条（"上次看到这里"的边界）；旧 2 列锚点没有时间 → $null，自动退化成纯文本锚点
+        # 锚点时间取**最新**那条（"上次读到的最新边界"）。
+        # 2026-12-05：原来取最旧，导致锚点永远停在老边界、每小时重读 20-27 屏；
+        #   旧 2 列锚点没有时间 → $null，自动退化成纯文本锚点。
         $qqAnchorTime = $null
-        $qqTmp = @($qqAnchorRecs | Where-Object { $_.time } | Sort-Object { $_.time })
+        $qqTmp = @($qqAnchorRecs | Where-Object { $_.time } | Sort-Object { $_.time } -Descending)
         if ($qqTmp.Count -gt 0) { $qqAnchorTime = $qqTmp[0].time }
-        $qqAnchorHitFirst = Test-ChatAnchorHit -Lines $v3.lines -Anchors $qqAnchors
+        $qqAnchorHitFirst = Test-QqHistoryTextBoundary -Lines @($v3.lines) -Anchors $qqAnchors
+        $hadAnchor = [bool]($qqAnchors.Count -gt 0 -or $qqAnchorTime)
+        $histHit = [bool]$qqAnchorHitFirst
+        # 2026-12-28：锚点没在首屏命中时留一条现场（key/锚点数/首屏行），否则白翻 40 屏只能靠猜
+        if ($hadAnchor -and -not $qqAnchorHitFirst) {
+          $firstPrev = ((@($v3.lines) | ForEach-Object { Get-ChatLineText $_ }) -join ' | ')
+          if ($firstPrev.Length -gt 220) { $firstPrev = $firstPrev.Substring(0, 220) + '…' }
+          Log ("  锚点首屏未命中：key={0} 锚点数={1}（{2}）首屏{3}行：{4}" -f $qqAnchorKey, $qqAnchors.Count, (($qqAnchors -join ' / ')), @($v3.lines).Count, $firstPrev)
+        }
         # R4（用户原话）：如果当前界面的时间就是上一次锚点的时间 → 没有新消息，不用向上翻滚。
         $curTimes = Get-ChatTimesFromLines -Lines @($v3.lines) -Now (Get-PassNow)
         $qqNoNewByTime = [bool]($qqAnchorTime -and $curTimes.newest -and ($curTimes.newest -le $qqAnchorTime))
-        if ($qqAnchorHitFirst -and $qqAnchors.Count -gt 0) {
-          Log '  往期滚动：当前屏全是上一轮记录过的内容 → 不往前翻'
-        } elseif ($qqNoNewByTime) {
+        if ($qqAnchorHitFirst -and $qqAnchors.Count -gt 0 -and -not $qqNoNewByTime) {
+          Log '  往期滚动：当前屏含历史锚点，但可能同时有新消息 → 仍检查更早一屏'
+        }
+        if ($qqNoNewByTime) {
           Log ('  往期滚动：当前屏最新时间 {0:MM-dd HH:mm} ≤ 锚点时间 {1:MM-dd HH:mm} → 没有新消息，不往前翻（不发滚轮）' -f $curTimes.newest, $qqAnchorTime)
         }
         # R5（用户原话）：点进了**非白名单**群聊/资料卡时，不许翻滚它的历史，直接识别出来去点白名单群。
@@ -1003,23 +1540,37 @@ function Invoke-QqMaaPass {
             if ((Get-QqLogicalKey -Alias ([string]$g2) -Groups $coverageGroups) -eq $preKey) { $guessOk = $true; break }
           }
         }
-        if (-not $preHit -or -not $guessOk) {
+        # 列表猜名只负责选候选；已切换后的真实白名单标题决定记录归属。
+        if ($preHit -and -not $guessOk) { Log ('  LIST_GUESS_MISMATCH：列表猜名与标题不同，按已确认标题归属：' + $preHit) }
+        if (-not $preHit) {
           Log ('  标题与目标不符或未识别：{0} → {1}，丢弃本次读取' -f $Target.name, $v3.header)
           return $null
         }
         $histInitial = if ($cfg.PSObject.Properties['qqHistoryScreens']) { [int]$cfg.qqHistoryScreens } else { 2 }
         $histHardMax = if ($cfg.PSObject.Properties['qqHistoryMaxScreens']) { [int]$cfg.qqHistoryMaxScreens } else { 40 }
         $histUntilAnchor = if ($cfg.PSObject.Properties['qqHistoryUntilAnchor']) { [bool]$cfg.qqHistoryUntilAnchor } else { $true }
-        $histN = if ($histUntilAnchor -and ($qqAnchors.Count -gt 0 -or $qqAnchorTime)) { $histHardMax } else { $histInitial }
+        $histN = if ($histUntilAnchor -and $hadAnchor) { $histHardMax } else { $histInitial }
+        # 2026-12-05：锚点已经在当前屏出现、且还有新消息 → 当前屏已覆盖边界，最多再查 1 屏，
+        #   不再像原来那样直接把上限设成 40（那会白翻到上限）。
+        if ($qqAnchorHitFirst -and -not $qqNoNewByTime) { $histN = [Math]::Min($histN, 1) }
+        # 一次性重建锚点：旧锚点已备份/清空，本轮只读当前屏，不补扫。
+        if ($RebaselineAnchors) { $histN = 0 }
         # 不翻的三种情况：① 不在白名单（R5）② 当前屏就是上次的记录（文本）③ 时间上也没有新消息（R4）
-        if (-not $preHit -or $qqAnchorHitFirst -or $qqNoNewByTime) { $histN = 0 }
+        if (-not $preHit -or $qqNoNewByTime) { $histN = 0 }
         if (-not $preHit) {
           Log ("  目标 y={0} 头部'{1}' 不在白名单 → 不翻历史，直接去找白名单群" -f $Target.y, $v3.header)
         }
         $histNotches = if ($cfg.PSObject.Properties['qqHistoryNotches']) { [int]$cfg.qqHistoryNotches } else { 3 }
         $histSettle = if ($cfg.PSObject.Properties['qqHistorySettleMs']) { [int]$cfg.qqHistorySettleMs } else { 600 }
-        $histMax = if ($cfg.PSObject.Properties['qqHistoryMaxLines']) { [int]$cfg.qqHistoryMaxLines } else { 150 }
-        if ($histN -gt 0 -and $histNotches -gt 0 -and $v3.chars -ge 4 -and (Test-QqWheelAllowed -Area 'chat')) {
+        $histMax = if ($cfg.PSObject.Properties['qqHistoryMaxLines']) { [int]$cfg.qqHistoryMaxLines } else { 300 }
+        $historyWheelAllowed = $false
+        $histIncomplete = $false
+        $histIncompleteWhy = ''
+        if ($histN -gt 0 -and $histNotches -gt 0 -and $v3.chars -ge 4) {
+          $historyWheelAllowed = [bool](Test-QqWheelAllowedWithFront -Area 'chat')
+          if (-not $historyWheelAllowed) { Log '  往期滚动：聊天区滚轮点被遮挡或不归 QQ → 未发滚轮，历史补扫未完成' }
+        }
+        if ($historyWheelAllowed) {
           Log ("  往期滚动：目标=翻到上次记录的边界（上限 {0} 屏）" -f $histN)
           $screens = @(, @($v3.lines))
           $scrolled = 0
@@ -1027,19 +1578,40 @@ function Invoke-QqMaaPass {
             try {
               [void](Invoke-QqChatWheel -Ctx $ctx -Notches (-$histNotches) -SettleMs $histSettle)
               $ph = Join-Path $shotDir ('qq-hist-{0}.png' -f $hi)
-              $sh = Get-QqShot -Ctx $ctx -Path $ph
+              $sh = Get-QqShot -Ctx $ctx -Path $ph -OcrUpscale $script:QqChatUpscale
               $vh = Get-QqChatView -Ctx $ctx -Rows $sh.rows
-              if (-not $sh.ok -or (Norm $vh.header) -ne (Norm $v3.header)) {
-                throw 'INPUT_TARGET_LOST: QQ 历史页标题改变或截图失败，丢弃本次读取'
+              # 标题/截图只决定“这一屏能不能用”，不是输入安全违规：
+              #   OCR 抖动、空帧都会让标题对不上，但已确认的首屏内容仍然有效。
+              #   因此安全降级（停止补扫、保留首屏、不推进锚点），不再整轮崩溃。
+              if (-not $sh.ok) { $histIncomplete = $true; $histIncompleteWhy = ('第 {0} 屏截图失败' -f $hi); break }
+              if ([string]::IsNullOrWhiteSpace($vh.header)) { $histIncomplete = $true; $histIncompleteWhy = ('第 {0} 屏读不到标题' -f $hi); break }
+              if ((Norm $vh.header) -ne (Norm $v3.header)) {
+                $histIncomplete = $true
+                $histIncompleteWhy = ('第 {0} 屏标题变为「{1}」' -f $hi, $vh.header)
+                break
               }
               $scrolled++
               if ($vh.chars -lt 4) { Log ('  往期滚动：第 {0} 屏读不到内容（可能到顶）→ 停止' -f $hi); break }
               # 到顶判断跟**上一屏**比（$screens 最后一项），不是最新那一屏：
               # 以前比 $screens[0]，翻到第 3 屏以后到顶也发现不了，会白滚到硬上限。
-              if ((($vh.lines -join "`n")) -eq ((@($screens[$screens.Count - 1])) -join "`n")) { Log ('  往期滚动：第 {0} 屏与上一屏相同（没滚动/到顶）→ 停止' -f $hi); break }
+              # ⚠️ 2026-11-23：$vh.lines 是 **OCR 行对象**，pscustomobject 的 ToString() 是空串，
+              #   直接 `-join` 两边都是空的 → 每屏都被判成"与上一屏相同"，翻一屏就停（还以为到顶了）。
+              $vhSig = ((@($vh.lines) | ForEach-Object { Get-ChatLineText $_ }) -join "`n")
+              $prevSig = ((@($screens[$screens.Count - 1]) | ForEach-Object { Get-ChatLineText $_ }) -join "`n")
+              if ($vhSig -eq $prevSig) { Log ('  往期滚动：第 {0} 屏与上一屏相同（没滚动/到顶）→ 停止' -f $hi); break }
+              # 2026-12-05：模糊重叠校验——两屏至少要有一条相同的消息。
+              #   接不上说明滚过头/跳屏：标记未完成、保留首屏，不硬合并，也不推进锚点。
+              $vhOverlap = Test-ChatScreenOverlap -Previous @($screens[$screens.Count - 1]) -Current @($vh.lines)
+              if ($vhOverlap -lt 1) {
+                $histIncomplete = $true
+                $histIncompleteWhy = ('第 {0} 屏与上一屏没有重叠（可能滚过头）' -f $hi)
+                Log ('  往期滚动：' + $histIncompleteWhy + ' → 停止补扫，保留首屏')
+                break
+              }
+              Log ('  往期重叠：第 {0} 屏与上一屏模糊匹配 {1} 行' -f $hi, $vhOverlap)
               # 停止条件（2026-10-27）：文本命中 **或** 时间越过锚点。
               #   原来只有文本判据 —— OCR 抖一两个字就永远命不中，于是白滚到硬上限 40 屏。
-              $vhHitText = Test-ChatAnchorHit -Lines $vh.lines -Anchors $qqAnchors
+              $vhHitText = Test-QqHistoryTextBoundary -Lines @($vh.lines) -Anchors $qqAnchors
               $vhHitTime = $false
               if ($qqAnchorTime) {
                 $vhTimes = Get-ChatTimesFromLines -Lines @($vh.lines) -Now (Get-PassNow)
@@ -1047,6 +1619,7 @@ function Invoke-QqMaaPass {
                 if ($vhHitTime) { $vhHitWhy = ('时间越过：本屏最旧 {0:MM-dd HH:mm} ≤ 锚点 {1:MM-dd HH:mm}' -f $vhTimes.oldest, $qqAnchorTime) }
               }
               if ($vhHitText -or $vhHitTime) {
+                $histHit = $true
                 $screens += , @($vh.lines)
                 $whyStop = @()
                 if ($vhHitText) { $whyStop += '文本命中锚点' }
@@ -1060,20 +1633,46 @@ function Invoke-QqMaaPass {
               throw   # 安全失败终止本轮，不恢复滚动、不写锚点、不继续点群
             }
           }
+          # 2026-12-05：翻到上限/循环结束仍没碰到锚点 → 不能把锚点往前挪，否则中间没读的那段
+          #   会被永久跳过。标记未完成，下一轮从原锚点重试。
+          if ($hadAnchor -and $scrolled -gt 0 -and -not $histHit -and -not $histIncomplete) {
+            $histIncomplete = $true
+            $histIncompleteWhy = ('翻到上限 {0} 屏仍未碰到锚点' -f $histN)
+            Log ('  往期滚动：' + $histIncompleteWhy + ' → 本轮不推进锚点，下轮从原处重试')
+          }
+          # 不管补扫是否完成，都先把聊天区滚回底部，避免界面停在历史中间。
           if ($scrolled -gt 0 -and (Test-QqWheelAllowed -Area 'chat')) {
             [void](Invoke-QqChatWheel -Ctx $ctx -Notches ($histNotches * $scrolled + 2) -SettleMs 400)
+          }
+          if ($histIncomplete) {
+            Log ('  往期滚动：{0} → 停止补扫；保留已确认首屏 {1} 字，本轮不推进锚点' -f $histIncompleteWhy, $v3.chars)
+          } elseif ($scrolled -gt 0) {
             $mergedLines = Merge-ChatScreens -Screens $screens -Header $v3.header -MaxLines $histMax -Log { param($m) Log $m }
-            $mergedText = ($mergedLines -join "`n")
-            $v3 = [pscustomobject]@{ text = $mergedText; header = $v3.header; chars = $mergedText.Length; lines = $mergedLines }
-            Log ('  往期滚动：翻了 {0} 屏 → 合并 {1} 行 / {2} 字（已滚回底部）' -f $scrolled, $mergedLines.Count, $v3.chars)
+            # 2026-12-05：合并达到 MaxLines 上限 = 最老的一部分可能被截断（Merge 保留的是最新 N 行）。
+            #   这时不能把锚点往前挪，否则没写进 spool 的那段会被永久跳过；保留首屏，下轮重试。
+            if (@($mergedLines).Count -ge $histMax) {
+              $histIncomplete = $true
+              $histIncompleteWhy = ('合并达到 MaxLines 上限（{0} 行，可能截断）' -f $histMax)
+              Log ('  往期滚动：' + $histIncompleteWhy + ' → 保留首屏，本轮不推进锚点')
+            } else {
+              # ⚠️ 2026-11-23：$mergedLines 是行对象，不能直接 -join（会得到空正文）。一律取 .text。
+              $mergedText = ((@($mergedLines) | ForEach-Object { Get-ChatLineText $_ }) -join "`n").Trim()
+              if ($mergedText.Length -lt 4 -and @($mergedLines).Count -gt 0) {
+                Log ('  ⚠️ 合并后正文为空（{0} 行取不到文本）→ 保留首屏正文 {1} 字，不写空正文' -f @($mergedLines).Count, $v3.chars)
+              } else {
+                $v3 = [pscustomobject]@{ text = $mergedText; header = $v3.header; chars = $mergedText.Length; lines = $mergedLines }
+              }
+              Log ('  往期滚动：翻了 {0} 屏 → 合并 {1} 行 / {2} 字（已滚回底部）' -f $scrolled, @($mergedLines).Count, $v3.chars)
+            }
           }
         }
+        Restore-QqFront   # 历史补扫结束（含"没敢滚"的情况）→ 立刻还原窗口层次
         $h3 = ''
         foreach ($g in $wl) { if (Test-QqHeaderExact -Name $v3.header -Pattern $g) { $h3 = $g } }
         # 列表行只能候选，不能替代聊天头部确认；头部读不清就放弃，避免错误群归属。
         if (-not $h3) { Log ("  目标 y={0} → 头部'{1}' 未严格确认，跳过" -f $Target.y, $v3.header) }
         elseif ($v3.chars -lt 4) { Log ("  目标 y={0} → {1} 正文太短（{2} 字），跳过" -f $Target.y, $h3, $v3.chars); $h3 = '' }
-        return [pscustomobject]@{ hit = $h3; text = $v3.text; header = $v3.header; chars = $v3.chars; lines = $v3.lines; rowName = ([string]$Target.name) }
+        return [pscustomobject]@{ hit = $h3; text = $v3.text; header = $v3.header; chars = $v3.chars; lines = $v3.lines; rowName = ([string]$Target.name); historyComplete = (-not $histIncomplete); anchorHit = [bool]$histHit; anchorScreens = [int]$scrolled; anchorTime = $qqAnchorTime }
       }
 
       # 判断一条读取结果是否要收下：哈希写进 $newState（哈希表是可变的，能跨作用域生效），
@@ -1082,6 +1681,10 @@ function Invoke-QqMaaPass {
       function Add-QqResult {
         param($Result)
         if (-not $Result.hit -or $Result.chars -lt 4) { return $null }
+        # 身份和正文已确认即算读到；业务关键词过滤只决定是否写入消息。
+        $logicalKey = Get-QqLogicalKey -Alias $Result.hit -Groups $coverageGroups
+        $foundGroups[$logicalKey] = $true
+        $script:QqRoundFound[$logicalKey] = $true
         $ruleR = Get-ChatRule -Name $Result.hit -Rules $chatRules -DefaultMode 'all' -DefaultKeywords @()
         # 2026-10-26：改用 Test-BroadcastKeyword —— 内置"告知所有人"全套词 + OCR 容错，
         # 配置里的 keywords 作为附加词（短词/完整名写哪种白名单都适用）。
@@ -1089,9 +1692,34 @@ function Invoke-QqMaaPass {
           Log ("  {0} 按规则只采[{1}]，本条没命中 → 不收" -f $Result.hit, (@(Get-BroadcastKeywords) + @($ruleR.keywords) -join '/'))
           return $null
         }
-        $logicalKey = Get-QqLogicalKey -Alias $Result.hit -Groups $coverageGroups
-        $foundGroups[$logicalKey] = $true
-        $script:QqRoundFound[$logicalKey] = $true
+        # 2026-12-05：锚点 = 上次读到的**最新边界**（最新 6 行 + 最新时间），
+        #   并且必须在内容 hash 判断**之前**保存。原来放在 hash 早退之后：
+        #   内容没变化的群锚点永远不前进；存最旧 3 行又会每小时重读 20-27 屏。
+        $recTimes = Get-ChatTimesFromLines -Lines @($Result.lines) -Now (Get-PassNow)
+        $histCompleteForAnchor = if ($Result.PSObject.Properties['historyComplete']) { [bool]$Result.historyComplete } else { $true }
+        if ($histCompleteForAnchor -and -not $Peek) {
+          try {
+            $anchorAll = @($Result.lines | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.text } } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $anchorKeep = @($anchorAll | Where-Object {
+              $t = ([string]$_ -replace '\s', '')
+              # 排除纯 UI/公告行；短行（“好的”“收到”）不单独当锚点。
+              $t.Length -ge 6 -and $t -notmatch '^(群公告|群聊成员|群成员|公告|置顶|以下为群公告)'
+            })
+            if ($anchorKeep.Count -eq 0) { $anchorKeep = $anchorAll }
+            $take = [Math]::Min(6, $anchorKeep.Count)
+            if ($take -gt 0) {
+              $tail = @($anchorKeep[($anchorKeep.Count - $take)..($anchorKeep.Count - 1)])
+              $stable = Get-ChatStableKey -Name $Result.header -Whitelist @($wl)
+              Save-ChatAnchors -AnchorFile (Join-Path $stateDir 'seen-anchors.txt') -Key ('qq|' + $stable) `
+                -Lines $tail -Take 6 -ConsolidateFuzzy $stable -ConsolidateWhitelist @($wl) -Time $recTimes.newest
+            }
+          } catch { }
+        }
+        Log ("  [锚点] {0} hit={1} screens={2} time={3} saved={4}" -f $Result.hit, [bool]$Result.anchorHit, [int]$Result.anchorScreens, $(if ($Result.anchorTime) { $Result.anchorTime.ToString('MM-dd HH:mm') } else { 'null' }), [bool]$histCompleteForAnchor)
+        try {
+          $line = (Get-Date).ToString('o') + "`tqq`t" + $Result.hit + "`t" + [bool]$Result.anchorHit + "`t" + [int]$Result.anchorScreens + "`t" + $(if ($Result.anchorTime) { $Result.anchorTime.ToString('o') } else { '' }) + "`t" + [bool]$histCompleteForAnchor + "`n"
+          [IO.File]::AppendAllText((Join-Path $stateDir 'anchor-state.tsv'), $line, (New-Object Text.UTF8Encoding($false)))
+        } catch { }
         $hh = [BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($Result.text))) -replace '-', ''
         # 去重要同时看"本轮已经收过的"（$newState）和"上一轮落盘的"（$state）——
         # 只看 $state 的话，同一个群在同一轮里被读两次（比如"当前已打开"+"点开候选"）会写两条重复记录。
@@ -1103,7 +1731,41 @@ function Invoke-QqMaaPass {
           Log ("  {0} 内容没变化，跳过" -f $Result.hit)
           return $null
         }
+        # 2026-12-28：模糊去重（OCR 抖动）。同一屏每轮 OCR 都会差几个字 → hash 变 → 重复写记录。
+        #   按"行"比较：本轮没有一行是上轮没见过的（相似度 80% 以内都算同一行）就跳过。
+        $lineKey = 'lastLines|' + $Result.hit
+        $prevLinesRaw = ''
+        if ($newState.ContainsKey($lineKey)) { $prevLinesRaw = [string]$newState[$lineKey] }
+        elseif ($state.ContainsKey($lineKey)) { $prevLinesRaw = [string]$state[$lineKey] }
+        $allCur = @()
+        foreach ($ln0 in ($Result.text -split "`n")) {
+          $n0 = Norm $ln0
+          if ($n0.Length -ge 4) { $allCur += $n0 }
+        }
+        $allCur = @($allCur | Select-Object -Unique)
+        # 取**最后 80 行**（最新消息在底部）；老消息被滚动上去不参与比较
+        $curLines = if ($allCur.Count -gt 80) { @($allCur[($allCur.Count - 80)..($allCur.Count - 1)]) } else { $allCur }
+        if ($prevLinesRaw -and $curLines.Count -gt 0) {
+          $prevLines = @($prevLinesRaw -split "`n" | Where-Object { $_ })
+          $newLineCount = 0
+          foreach ($cl in $curLines) {
+            $matched = $false
+            foreach ($pl in $prevLines) {
+              $minLen = [Math]::Min($cl.Length, $pl.Length)
+              if ([Math]::Abs($cl.Length - $pl.Length) -gt [Math]::Max(1, [int][Math]::Floor($minLen * 0.2))) { continue }
+              if (Test-ChatTextSimilar -A $cl -B $pl -MinRatio 0.8) { $matched = $true; break }
+            }
+            if (-not $matched) { $newLineCount++ }
+          }
+          if ($newLineCount -eq 0) {
+            Log ("  {0} 内容没变化（模糊去重：OCR 抖动，{1} 行都与上轮相似），跳过" -f $Result.hit, $curLines.Count)
+            $newState[$lineKey] = ($curLines -join "`n")
+            return $null
+          }
+          Log ("  {0} 有 {1} 行新内容（模糊去重）" -f $Result.hit, $newLineCount)
+        }
         $newState[('maa|' + $Result.hit)] = $hh
+        if ($curLines.Count -gt 0) { $newState[$lineKey] = ($curLines -join "`n") }
         Log ("  {0} → 收下 {1} 字" -f $Result.hit, $Result.chars)
         # 群名（写进 chat 字段）优先用"头部 OCR 认出来的"；头部是乱码时（实测示例群I被读成
         # "确定选鞅剁瞬翦，我们不会干涉特别多，"）退回**列表行名**，别把乱码写进待办。
@@ -1127,9 +1789,7 @@ function Invoke-QqMaaPass {
             if ($rowRaw.Contains('：') -or $rowRaw.Contains(':') -or $rowNorm.Length -gt 24) { $chatName = $Result.hit }
           }
         }
-        # 锚点时间（2026-10-27）= 本轮读到的**最旧**那条时间戳，也就是"上次看到这里"的边界。
-        $recTimes = Get-ChatTimesFromLines -Lines @($Result.lines) -Now (Get-PassNow)
-        if (-not $Peek) { try { Save-ChatAnchors -AnchorFile (Join-Path $stateDir 'seen-anchors.txt') -Key ('qq|' + (Get-ChatStableKey -Name $Result.header -Whitelist @($wl))) -Lines @($Result.lines | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.text } }) -ConsolidateFuzzy (Get-ChatStableKey -Name $Result.header -Whitelist @($wl)) -ConsolidateWhitelist @($wl) -Time $recTimes.oldest } catch { } }
+        # 锚点已在上面（hash 判断之前）保存；这里只保留发送时间。
         # R6（2026-10-27）：消息的**发送时间**单独结构化（以前只有正文第一行的 "昨天19：22"，下游没法用）。
         #   text 保持原样不动（下游提示词不用改），只多一个 sendTime 字段。
         $sendIso = if ($recTimes.oldest) { $recTimes.oldest.ToString('o') } else { $null }
@@ -1138,7 +1798,7 @@ function Invoke-QqMaaPass {
           chat = $chatName; expected = $Result.hit; verified = $true; changed = $true
           sendTime = $sendIso
           text = ($chatName + "`n" + $Result.text)
-          lines = @($Result.lines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = $_.text } })
+          lines = @($Result.lines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = (Format-OcrText ([string]$_.text)) } })
         }
       }
 
@@ -1154,7 +1814,22 @@ function Invoke-QqMaaPass {
           # 子列表，之后所有点击都落在子列表里，白名单群全漏（实测：点了它之后"示例群I"没采到，
           # 兜底时抓到的也是子列表的会话）。
           if ((Norm $r.name) -like '*群助手*') { continue }
+          # 2026-12-28：名字带冒号 = "发送人：内容"的预览行。scanAllRows=true 时歧义行也会被点，
+          #   实测 '25新闻某同学：超人频j首屮新啦、' 被点后打开的是「群助手」→ 别的对话。
+          #   预览行一律不点（不论有没有命中白名单）。
+          if (([string]$r.name) -match '[:：]') {
+            Log ("  [跳过·疑似预览行] '{0}'" -f $r.name)
+            continue
+          }
           $pre = @($wl | Where-Object { Test-QqPrefix -name $r.name -pattern $_ })
+          # 2026-12-28：名字带冒号/预览特征的，几乎一定是"发送人：内容"的预览行，不是群名。
+          #   以前只按前缀粗筛，预览行里带白名单词（如"示例部门副部孙：小红书更新"）也会被点，
+          #   点开常常落到相邻的另一个会话上（日志：标题与目标不符 → 示例学校新闻后期组长示例成员E）。
+          #   这里在点击前就跳过，不再拿预览行去点。
+          if ($pre.Count -gt 0 -and (Test-QqCandidateLikelyPreview -Name ([string]$r.name) -Guess ($pre -join '/') -Whitelist @($wl))) {
+            Log ("  [跳过·疑似预览行] '{0}'（命中 {1}，但名字带冒号/预览特征）" -f $r.name, ($pre -join '/'))
+            continue
+          }
           # scanAllRows 仍兜底 OCR 漏名，但不再点击每条普通非白名单行：
           #   · 缺失/极短文字、仅读到一条 OCR 行、明显像预览/时间戳的行保留为“歧义候选”；
           #   · 有正常长度、无预览特征且不匹配白名单的名字视为明确无关，跳过；
@@ -1168,9 +1843,18 @@ function Invoke-QqMaaPass {
             $textsN = if ($r.PSObject.Properties['texts']) { @($r.texts | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }) } else { @() }
             $hasPreviewMark = $rawName -match '[：:，,。！？!?…~]' -or
                               $rawName -match '^(今天|昨天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}[:：]\d{1,2})'
-            $ambiguous = ($normName.Length -lt 2) -or ($normName.Length -le 2) -or
-                         ($textsN.Count -le 1) -or ($normName.Length -gt 18) -or $hasPreviewMark
-            if (-not $ambiguous) { continue }
+            # 2026-12-28：收紧歧义候选。只在“名字根本没读出来”（≤2 字）或“整行只读到一条 OCR 行”
+            #   （名字漏失、只剩预览）时才点。原来把“带标点 / 长度>18”的可读名字也当歧义候选去点，
+            #   实测点到 YEU粥粥粥？！蟑螂聚集地（65）、就叫我小柯吧、我的电量 等私人会话
+            #   （被 QQ 标成已读），还多次点到群助手、要退回列表。这些名字可读且不含任何白名单词，
+            #   没有理由点；真正 OCR 掉名字的行靠上面两个条件仍会被点到。
+            $ambiguous = ($normName.Length -le 2) -or ($textsN.Count -le 1)
+            if (-not $ambiguous) {
+              if ($hasPreviewMark -or ($normName.Length -gt 18)) {
+                Log ("  [跳过·歧义行] '{0}'（名字可读且非白名单，不盲点）" -f $rawName)
+              }
+              continue
+            }
             # ⚠️ 2026-10-15 修：避免使用未赋值作用域变量作为边界；末行只在截图边缘跳过。
             if ($ctx -and $r.y -gt ($ctx.captureH * 0.95)) { continue }
           }
@@ -1196,11 +1880,37 @@ function Invoke-QqMaaPass {
         $rowsT = Get-QqSessionRows -Ctx $ctx -Rows $shotT.rows -MaxRows ([int]$(if ($cfg.autoReadMaxRows) { $cfg.autoReadMaxRows } else { 12 })) -RowHeightOverride $script:QqPitch -FirstRowYOverride $script:QqFirstY
         $ts = Get-QqTargets -RowsIn $rowsT
         if ($MaxTargets -gt 0 -and $ts.Count -gt $MaxTargets) { $ts = @($ts | Select-Object -First $MaxTargets) }
+        if (-not ($NoAutoClick -or $ReadOpen) -and -not (Test-QqListClickAllowed -ListReady ([bool]$script:QqListReady) -StopScreen ([bool]$script:QqStopScreenOnClickNoChange) -NoAutoClick ([bool]$NoAutoClick) -ReadOpen ([bool]$ReadOpen))) {
+          $why = if ($script:QqStopScreenOnClickNoChange) { '上一个点击的状态未切换/未确认' } else { '列表归位未确认' }
+          Log ("  [列表/点击状态保护] {0}；候选 {1} 个不再点击，只读当前已打开会话" -f $why,$ts.Count)
+          return 0
+        }
         Log ("  本屏候选 {0} 个（每行只点一次）" -f $ts.Count)
         $found = 0
         foreach ($t in $ts) {
+          if (-not (Test-QqListClickAllowed -ListReady ([bool]$script:QqListReady) -StopScreen ([bool]$script:QqStopScreenOnClickNoChange) -NoAutoClick ([bool]$NoAutoClick) -ReadOpen ([bool]$ReadOpen))) {
+            Log ("  [点击停止] 状态闸门触发，本屏剩余 {0} 个候选不再点击" -f ([Math]::Max(0,$ts.Count - $found)))
+            break
+          }
           $script:QqDoneYs += $t.y
           $r = Read-QqTarget -Target $t -Settle $Settle
+          if ($r -and $r.stopScreen) {
+            Log ("  [点击停止] 候选「{0}」的界面状态未确认；本屏剩余 {1} 个候选全部跳过" -f $t.name,([Math]::Max(0,$ts.Count - ($found+1))))
+            break
+          }
+          if ($r -and $r.renderEmpty) {
+            Log ("  [候选跳过] 空渲染且行名像联系人/预览；继续下一个候选「{0}」" -f $t.name)
+            continue
+          }
+          if ($r -and $r.sameCurrentChat) {
+            # 当前聊天本就已选中：复用本轮初始屏读取结果，不重点击，也不把它算成“没切换”。
+            $sameView = $script:QqInitialChatView
+            $sameResult = [pscustomobject]@{ hit=''; text=$sameView.text; header=$sameView.header; chars=$sameView.chars; lines=$sameView.lines; rowName=$t.name }
+            foreach($gSame in $wl){ if(Test-QqHeaderExact -Name $sameView.header -Pattern $gSame){$sameResult.hit=$gSame;break} }
+            $rec = Add-QqResult -Result $sameResult
+            if($rec){$script:QqPendingRecords += ,$rec;$found++}
+            continue
+          }
           $rec = Add-QqResult -Result $r
           if ($rec) { $script:QqPendingRecords += , $rec; $found++ }
         }
@@ -1215,49 +1925,12 @@ function Invoke-QqMaaPass {
       # 若沿用 QqDoneYs 就会被"已点过"挡掉，兜底形同虚设。
       $script:QqFallbackYs = @()
 
-      # ⓿ 先把会话列表滚到**顶部**（2026-10-27 新增）。
-      #   事故：10-26 16:52~17:05 那轮没读到 示例群B —— 查下来的真因是**采集器从不回顶**：
-      #   它只从"列表当前停留的位置"往下读，列表停在中间时，上方的群永远读不到。
-      #   注意两点（都是实测踩过的）：
-      #     ① 必须用**真实滚轮** Invoke-QqWheel —— Maa 的 Scroll 对 QQ 列表纹丝不动（全部返回 True 但界面没动）；
-      #     ② 判据用"再滚一屏后 OCR 内容没变化"＝到顶了，不靠固定次数。
-      if (-not $ReadOpen -and (Test-QqWheelAllowed)) {
-        $toTopMax = if ($cfg.PSObject.Properties['listToTopRounds']) { [int]$cfg.listToTopRounds } else { 8 }
-        $prevSig = ''
-        $moved = 0
-        for ($ti = 0; $ti -lt $toTopMax; $ti++) {
-          $sTop = Get-QqShot -Ctx $ctx -Path (Join-Path $shotDir ("qq-top-{0}.png" -f $ti))
-          $sigNow = (@($sTop.rows | Where-Object { $_.x -lt ([double]$ctx.captureW * 0.42) } | Sort-Object y | ForEach-Object { [string]$_.text }) -join '|')
-          if ($ti -gt 0 -and $sigNow -eq $prevSig) { break }
-          $prevSig = $sigNow
-          [void](Invoke-QqWheel -Ctx $ctx -Notches (-5) -SettleMs 550)
-          $moved++
-        }
-        Log ("  会话列表已滚到顶部（真实滚轮 {0} 次）" -f $moved)
-      } elseif (-not $ReadOpen) {
-        # 2026-11-06：遮挡兜底（与上面"滚到顶部"处同一套）：临时置顶 → 按内容签名滚到顶 → 复原 z 序
-        $topmostOn = -not ($cfg.PSObject.Properties['topmostScroll'] -and $cfg.topmostScroll -eq $false)
-        $doneTop = $false
-        if ($topmostOn) {
-          try {
-            $tt2 = Invoke-QqTopmostToTop -Ctx $ctx
-            $doneTop = [bool]$tt2.ok
-            if ($doneTop) {
-              $script:QqWheelObstructed = $false    # 同上：兜底成功就不算环境跳过
-              Log ("  已滚到顶部（临时置顶，{0} 轮，z 序已复原）" -f $tt2.rounds)
-            }
-            else { Log '  临时置顶后滚动点仍不归 QQ（可能有别的置顶窗口）→ 放弃滚动' }
-          } catch { Log ('  临时置顶滚动失败：' + $_.Exception.Message) }
-        }
-        if (-not $doneTop) { Log '  列表滚动点被遮住 → 跳过"滚到顶部"，只读当前这屏' }
-      }
-
       # ① 先处理当前这一屏
       [void](Invoke-QqScreen -Settle $settle)
 
       # ② 再滚回列表顶部读一屏（可选；实测回滚不稳定，默认关）
       $topPass = if ($cfg.PSObject.Properties['topPassScroll']) { [int]$cfg.topPassScroll } else { 0 }
-      if ($topPass -gt 0) {
+      if ($script:QqListReady -and -not $script:QqStopScreenOnClickNoChange -and $topPass -gt 0) {
         $missingTop = @(Get-QqMissingAliases -Groups $coverageGroups -Found $foundGroups)
         if ($missingTop.Count -gt 0) {
           Log ("  回到顶部再读一屏（还缺：{0}）" -f ($missingTop -join '、'))
@@ -1272,19 +1945,31 @@ function Invoke-QqMaaPass {
       # **全部返回 True 但 QQ 列表纹丝不动**；真实滚轮事件（mouse_event WHEEL）才有效。
       # 滚轮需要光标在列表上，Invoke-QqWheel 会临时移过去、滚完还原。
       $scrollSearchSteps = if ($cfg.PSObject.Properties['scrollSearchSteps']) { [int]$cfg.scrollSearchSteps } else { 8 }
-      if (-not ($NoAutoClick -or $ReadOpen) -and $scrollSearchSteps -gt 0 -and -not (Test-QqWheelAllowed)) {
+      # 2026-11-17：门禁只算一次（被遮就先临时置顶再试），下面两处都看这个结果，
+      #   不能像原来那样把 Test-QqWheelAllowed 调两遍——那样会在置顶/还原之间反复抖动。
+      $listWheelOk = $false
+      if ($script:QqListReady -and -not $script:QqStopScreenOnClickNoChange -and -not ($NoAutoClick -or $ReadOpen) -and $scrollSearchSteps -gt 0) {
+        $listWheelOk = [bool](Test-QqWheelAllowedWithFront -Area 'list')
+      }
+      if ($script:QqListReady -and -not $script:QqStopScreenOnClickNoChange -and -not ($NoAutoClick -or $ReadOpen) -and $scrollSearchSteps -gt 0 -and -not $listWheelOk) {
         Log '  列表滚动点被遮住 → 跳过"滚动找群"，只读当前可见屏'
       }
-      if (-not ($NoAutoClick -or $ReadOpen) -and $scrollSearchSteps -gt 0 -and (Test-QqWheelAllowed)) {
+      if ($listWheelOk) {
         $missingNow = @(Get-QqMissingAliases -Groups $coverageGroups -Found $foundGroups)
         if ($missingNow.Count -gt 0) {
           Log ("  滚动找群：还缺 {0}（最多滚 {1} 步，每步 2 格）" -f ($missingNow -join '、'), $scrollSearchSteps)
           $rolled = 0
           $rejectedNames = @()
+          $searchPrevSig = ''; $searchStableSteps = 0
           for ($step = 1; $step -le $scrollSearchSteps; $step++) {
+            if ($script:QqStopScreenOnClickNoChange) { Log '    点击状态未确认，停止后续滚动搜索'; break }
             [void](Invoke-QqWheel -Ctx $ctx -Notches 2)
             $rolled += 2
             $s5 = Get-QqShot -Ctx $ctx -Path (Join-Path $shotDir 'qq-maa-list.png')
+            $searchSig = ConvertTo-QqListSignature -Rows @($s5.rows) -CaptureW ([double]$ctx.captureW) -CaptureH ([double]$ctx.captureH) -XFrom ([double]$cfg.sessionXFrom) -XTo ([double]$cfg.sessionXTo)
+            if ($searchSig -and $searchSig -eq $searchPrevSig) { $searchStableSteps++ } else { $searchStableSteps=0 }
+            $searchPrevSig=$searchSig
+            if ($searchStableSteps -ge 2) { Log ("    列表签名连续 {0} 步不变，判定已到底，停止继续下滚" -f $searchStableSteps); break }
             $auto5 = Get-QqGridAuto -Ctx $ctx -Rows $s5.rows -Whitelist $missingNow -MaxRows $maxRows
             $rows5 = $auto5.rows
             # 只挑"还没读到的那些群"对应的行（列表已滚动，y 位置的含义变了，所以不能沿用 $script:QqDoneYs）
@@ -1292,6 +1977,11 @@ function Invoke-QqMaaPass {
             foreach ($r in $rows5) {
               $pre = @($missingNow | Where-Object { Test-QqPrefix -name $r.name -pattern $_ })
               if ($pre.Count -eq 0) { continue }
+              # 2026-12-28：滚动找群同样跳过"预览行"（名字带冒号/预览特征），避免点到相邻的个人会话
+              if (Test-QqCandidateLikelyPreview -Name ([string]$r.name) -Guess ($pre -join '/') -Whitelist @($wl)) {
+                Log ("    [跳过·疑似预览行] '{0}'（命中 {1}）" -f $r.name, ($pre -join '/'))
+                continue
+              }
               # 过滤①：白名单里带数字的，行名必须**精确**含那段数字（OCR 对数字很准；实测不加这条会把
               #          "2020级初三9班" 当成 "2026级…" 的候选）
               $pre = @($pre | Where-Object {
@@ -1334,13 +2024,24 @@ function Invoke-QqMaaPass {
           }
         }
       }
+      Restore-QqFront   # 滚动找群结束 → 还原窗口层次（兜底：下面还有一处、入口层还有一处）
       $stillMissing = @(Get-QqMissingAliases -Groups $coverageGroups -Found $foundGroups)
 
       # 兜底（2026-10-26）：OCR 偶尔读到了群名、但 Get-QqSessionRows 的固定行距网格没把它
       #   解析成会话行 → 这个群一次都没被点到（实测 示例群B：原始行明明有「示例群B 有 限 集 团」，
       #   却整轮没点）。这里对还没读到的群，直接按**原始 OCR 行**找关键词，点一次再做头部判定；
       #   点错不记，继续试下一个候选（不影响正常路径）。
-      if ($stillMissing.Count -gt 0 -and -not ($NoAutoClick -or $ReadOpen)) {
+      if ($script:QqListReady -and -not $script:QqStopScreenOnClickNoChange -and $stillMissing.Count -gt 0 -and -not ($NoAutoClick -or $ReadOpen)) {
+        # 2026-11-17：兜底读的是**整窗屏幕截图**。QQ 被别的窗口盖住时，截到的是别人窗口的内容
+        #   （实测：把 DSH 里"…验证班级群能否被读到"这句当成 QQ 列表行，还照着坐标去点）。
+        #   所以截屏前先确认 QQ 在最上面；不在就临时置顶，截完（含点击）立刻还原。
+        $frontForShot = $false
+        try { if (-not (Test-QqWheelAllowed -Area 'list')) { $frontForShot = $true } } catch { }
+        if ($frontForShot) {
+          Log '  兜底截屏前：QQ 不在最上面 → 临时提到最前（截完立刻还原）'
+          $frontForShot = ($null -ne (Enter-QqTempFront -Ctx $ctx))
+          Start-Sleep -Milliseconds 120
+        }
         try {
           # 兜底用**屏幕截图**（已验证：19:43 那次靠它把 示例群B 和示例群I都补上了）。
           # 为什么不用 Maa 抓图：968x720 的抓图 OCR 会漏行（实测"第 一 次 月 视 频"
@@ -1355,6 +2056,7 @@ function Invoke-QqMaaPass {
                 $t7 = [string]$_.text
                 if (($t7 -replace '\s', '').Length -lt 2) { return $false }
                 if ($_.y -lt ($winF.h * 0.10) -or $_.y -gt ($winF.h * 0.92)) { return $false }
+                if (Test-QqCandidateLikelyPreview -Name $t7 -Guess ([string]$g) -Whitelist @($wl)) { return $false }
                 (Test-QqPrefix -name $t7 -pattern $g)
               })
             foreach ($c7 in $cands) {
@@ -1377,6 +2079,7 @@ function Invoke-QqMaaPass {
             }
           }
         } catch { Log ('    兜底点击失败：' + $_.Exception.Message) }
+        finally { if ($frontForShot) { Restore-QqFront } }   # 兜底结束（含失败/异常）一定还原窗口层次
         $stillMissing = @(Get-QqMissingAliases -Groups $coverageGroups -Found $foundGroups)
       }
       if ($stillMissing.Count -gt 0) { Log ("  本轮没读到的逻辑群：" + ((Get-QqMissingLogicalGroups -Groups $coverageGroups -Found $foundGroups | ForEach-Object { Format-QqLogicalGroup $_ }) -join '、')) }
@@ -1443,12 +2146,14 @@ function Invoke-QqMaaPass {
       [void][WxNative]::SetForegroundWindow($prevFg)
       Start-Sleep -Milliseconds 300
     }
-    if ($script:QqPendingRecords.Count -gt 0) { $records += $script:QqPendingRecords }
+    foreach ($pr in @($script:QqPendingRecords)) { if ($pr) { [void]$records.Add($pr) } }
     $script:QqPendingRecords = @()
+    $script:QqAbortRecs = $null      # 正常路径已经落盘，别让异常兜底再写一遍
+    $script:QqAbortState = $null
     $md5.Dispose()
 
     if (-not $Peek) {
-      foreach ($r in $records) { Write-Record $r }
+      foreach ($r in $records) { [void](Write-Record $r) }
       foreach ($k in $newState.Keys) { $state[$k] = $newState[$k] }
       Save-StateMap $state $stateFile
       Log ("本轮写出 {0} 条记录" -f $records.Count)
@@ -1476,7 +2181,29 @@ function Invoke-QqMaaPass {
 }
 
 # ============ 屏幕截取模式（老办法，兜底） ============
+function Get-QqWindowInfo {
+  <# QQ 专用窗口信息。
+     ⚠️ Get-WxWindowInfo 是微信专用：它内部调 Test-WxTargetWindowIdentity，
+     要求进程名是 Weixin/WeChat —— 对 QQ 窗口永远返回 $null。
+     2026-12-03 前，QQ 屏幕兜底因此每轮都误判"窗口不可见"，整条兜底等于死了。 #>
+  param([Parameter(Mandatory = $true)][IntPtr]$Hwnd)
+  try { $rp = Get-WxPhysicalRect -Hwnd $Hwnd } catch { return $null }
+  if ($null -eq $rp) { return $null }
+  return [pscustomobject]@{
+    hwnd = $Hwnd; left = $rp.left; top = $rp.top; width = $rp.width; height = $rp.height
+    minimized = [WxNative]::IsMin($Hwnd); visible = [WxNative]::IsWindowVisible($Hwnd)
+    dpi = $rp.dpi; dpiAware = [bool]$script:WxDpiAware
+  }
+}
+
 function Invoke-QqScreenPass {
+  # 2026-12-03：屏幕兜底也要用「聊天头部严格匹配」（Test-QqHeaderExact），
+  #   而它定义在 maafw-probe\qqread.ps1 里，只有 Maa 模式会加载 → 屏幕模式一走到白名单
+  #   判定就报 "无法将 Test-QqHeaderExact 项识别为 cmdlet"。这里按需补载（纯函数定义，无副作用）。
+  if (-not (Get-Command Test-QqHeaderExact -ErrorAction SilentlyContinue)) {
+    $qr = Join-Path $maaDir 'qqread.ps1'
+    if (Test-Path -LiteralPath $qr) { . $qr }
+  }
   Log '===== QQ 采集 第 1 轮（屏幕截取模式）====='
   $w = Find-QqMainWindow
   if (-not $w) {
@@ -1488,7 +2215,7 @@ function Invoke-QqScreenPass {
     try {
       $pidsQ = @($qqProcs | ForEach-Object { [UInt32]$_.Id })
       $visCnt = 0; $hidCnt = 0; $otherCnt = 0
-      foreach ($ln in [WxNative]::ListTopWindows($pidsQ)) {
+      foreach ($ln in [WxNative]::ListQqWindows($pidsQ)) {
         $pp = $ln -split '\|'
         if ($pp[7] -eq $cfg.windowClass -and $pp[8] -eq $cfg.windowTitle) {
           if ($pp[1] -eq 'True') { $visCnt++ } else { $hidCnt++ }
@@ -1501,16 +2228,24 @@ function Invoke-QqScreenPass {
     return 0
   }
 
-  $info = Get-WxWindowInfo -Hwnd $w.hwnd
+  $info = Get-QqWindowInfo -Hwnd $w.hwnd
   $hidden = ($null -eq $info) -or ($info.minimized) -or ($info.width -lt 300) -or ($info.height -lt 250)
   if ($hidden -and $cfg.restoreIfMinimized) {
     Log 'QQ 窗口不可见 → 尝试恢复'
     [void](Restore-WxWindow -Hwnd $w.hwnd)
     Start-Sleep -Milliseconds 1800
-    $info = Get-WxWindowInfo -Hwnd $w.hwnd
-    $hidden = ($null -eq $info) -or ($info.minimized) -or ($info.width -lt 300)
+    $info = Get-QqWindowInfo -Hwnd $w.hwnd
+    $hidden = ($null -eq $info) -or ($info.minimized) -or ($info.width -lt 300) -or ($info.height -lt 250)
   }
-  if ($hidden) { Log '跳过：QQ 窗口不可见（点托盘图标打开主面板）'; $script:skipNote = 'QQ 窗口不可见，本轮跳过'; return 0 }
+  if ($hidden) {
+    if ($null -eq $info) {
+      Log 'QQ 窗口信息读取失败（窗口可能已销毁）'
+    } else {
+      Log ("QQ 窗口不可见/过小：visible={0} min={1} {2}x{3}" -f $info.visible, $info.minimized, $info.width, $info.height)
+    }
+    Log '跳过：QQ 窗口不可见（点托盘图标打开主面板）'
+    $script:skipNote = 'QQ 窗口不可见，本轮跳过'; return 0
+  }
   Log ("窗口 {0}x{1} @ ({2},{3}) hwnd={4}" -f $info.width, $info.height, $info.left, $info.top, $w.hwnd)
 
   if ($cfg.topmostWhileCapture) { [void][WxNative]::SetWindowPos($w.hwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x0043) }
@@ -1558,7 +2293,7 @@ function Invoke-QqScreenPass {
       lines = @($chatLines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = $_.text } })
     }
     if (-not $Peek) {
-      Write-Record $rec
+      [void](Write-Record $rec)
       $st0[('open|' + $hit)] = $h
       Save-StateMap $st0 $stateFile
       Log '已写出 1 条聊天记录'
@@ -1661,7 +2396,7 @@ function Invoke-QqScreenPass {
 
   if (-not $Peek) {
     if ($records.Count -gt 0) {
-      foreach ($r in $records) { Write-Record $r }
+      foreach ($r in $records) { [void](Write-Record $r) }
       Log ("本轮写出 {0} 条记录" -f $records.Count)
     } else { Log '本轮写出 0 条记录（白名单会话没有变化）' }
     Save-StateMap $newState $stateFile
@@ -1676,10 +2411,19 @@ function Invoke-QqScreenPass {
 function Invoke-QqPass {
   Initialize-QqRoundCoverage
   $script:QqWheelObstructed = $false
+  $script:QqListReady = $true
+  $toTopRequested = if ($cfg -and $cfg.PSObject.Properties['normalizeListToTop']) { [bool]$cfg.normalizeListToTop } else { $true }
+  if (-not $toTopRequested) { $script:QqListReady = $false }
+  $script:QqStopScreenOnClickNoChange = $false
+  $script:QqCurrentHeader = ''
   # R1（2026-10-27 用户要求）：记录**本轮命令执行时间**，整轮只取一次。
   #   后面所有"昨天/今天/前天"的时间解析都以它为准（锚点时间判据也靠它）。
   $script:PassNow = Get-Date
   Log ('本轮执行时间 {0:yyyy-MM-dd HH:mm:ss}（相对时间以它为准）' -f $script:PassNow)
+  # 2026-12-02：QQ 收进托盘 → 整轮 env-skip。11-25~12-01 的 60 轮里 49 轮都是这样，QQ 那几路等于断了。
+  #   这里先尝试把主面板唤出来；唤不出（QQ 没开、或被策略挡住）就照旧走环境跳过，不假装成功。
+  #   -Peek 是空跑，不许动用户的桌面。
+  if (-not $Peek) { [void](Invoke-QqSummonFromTray) }
   $mode = 'auto'
   if ($MaaMode) { $mode = 'maa' } elseif ($ScreenMode) { $mode = 'screen' } elseif ($cfg.captureMode) { $mode = [string]$cfg.captureMode }
   if ($mode -eq 'maa') { return (Invoke-QqMaaPass) }
@@ -1707,7 +2451,7 @@ if (Get-Command Restore-QqIfMoved -ErrorAction SilentlyContinue) {
 function Invoke-QqCalibrate {
   $mw = Find-QqMainWindow
   if (-not $mw) { Write-Host '找不到 QQ 主窗口 —— 请先打开 QQ（主面板）再标定。'; return 1 }
-  $w = Get-WxWindowInfo -Hwnd $mw.hwnd
+  $w = Get-QqWindowInfo -Hwnd $mw.hwnd
   if ($null -eq $w -or $w.width -lt 200) { Write-Host 'QQ 窗口当前不可见/最小化，先恢复再标定。'; return 1 }
   $f = Get-WxDpiFactorOf $w
   Write-Host ''
@@ -1778,27 +2522,62 @@ function Test-QqEnvSkip([string]$msg) {
   if ($msg -match 'QQ 无法取得前台') { return $true }
   if ($msg -match '滚动点不在目标窗口上') { return $true }
   if ($msg -match '滚轮候选点均被遮挡') { return $true }
+  # 2026-11-17：两个采集任务原来都定在 :04:12，**同一分钟启动**，抢 wxlib 的鼠标输入锁：
+  #   微信采集器先拿到锁，QQ 侧就抛 INPUT_BUSY。这本来是"我们主动不发输入"（和遮挡同类），
+  #   却按"崩溃"记了 code=1 → 自检每小时红一次，真故障反而被淹（11-17 09:04 实测 3/9）。
+  if ($msg -match 'INPUT_BUSY') { return $true }
+  # 2026-11-17：INPUT_ABORTED = 滚动途中用户动了鼠标（或目标被遮），采集器主动停手。
+  #   这和 INPUT_BUSY 一样是"我们主动不发输入"，不是代码故障，不该亮红灯。
+  if ($msg -match 'INPUT_ABORTED') { return $true }
   return $false
 }
 
 if ($Once) {
+  # 2026-12-05：一次性锚点重建。旧锚点（最旧 3 行/2 列）先备份再清空；
+  #   本轮 Read-QqTarget 会强制 histN=0（只读当前屏），随后按"最新 6 行 + 最新时间"写新锚点。
+  #   ⚠️ 只跑一次；不要写进计划任务。
+  if ($RebaselineAnchors) {
+    if ($Peek) {
+      Log '锚点重建：-Peek 模式不修改锚点文件（去掉 -Peek 才会真的重建）'
+    } else {
+      $af = Join-Path $stateDir 'seen-anchors.txt'
+      if (Test-Path -LiteralPath $af) {
+        $bak = $af + '.bak-v2-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Copy-Item -LiteralPath $af -Destination $bak -Force
+        # 2026-12-28：只清 QQ 锚点，保留 wx|（微信侧锚点不受影响）
+        $keepWx = @([System.IO.File]::ReadAllLines($af, [System.Text.Encoding]::UTF8) | Where-Object { $_ -like 'wx|*' })
+        if ($keepWx.Count -gt 0) {
+          [System.IO.File]::WriteAllLines($af, $keepWx, (New-Object System.Text.UTF8Encoding($false)))
+        } else {
+          Remove-Item -LiteralPath $af -Force
+        }
+        Log ('锚点重建：旧 QQ 锚点已备份到 ' + $bak + '，本轮只读当前屏')
+      } else {
+        Log '锚点重建：没有旧锚点，本轮只读当前屏'
+      }
+    }
+  }
   $script:skipNote = ''
   # 入口层兜底：Invoke-QqPass 里**任何**没被处理的异常都要留下 code=1 的运行状态（否则"崩了"和"没跑"在数据上一样，自检看不见）
   try { [void](Invoke-QqPass) } catch {
     $msg = $_.Exception.Message
     if (Test-QqEnvSkip $msg) {
       Log ('本轮跳过（环境条件不满足，不是代码故障）：' + $msg)
-      $script:skipNote = 'QQ 窗口被其他窗口遮挡 → 本轮跳过滚动（把 QQ 露出来即可恢复）'
+      $script:skipNote = if ($msg -match 'INPUT_BUSY') { '另一采集器正在操作鼠标（输入被占用）→ 本轮跳过，不是故障' } else { 'QQ 窗口被其他窗口遮挡 → 本轮跳过滚动（把 QQ 露出来即可恢复）' }
     } else {
       Log ('本轮崩溃：' + $msg); $script:skipNote = '本轮崩溃：' + $msg
     }
+    # 2026-11-24：中断前把本轮**已经确认**的记录照常落盘（否则读到的全白读）
+    try { [void](Write-QqAbortRecords -Peek:$Peek) } catch { Log ('  兜底写记录失败：' + $_.Exception.Message) }
   }
   if (Get-Command Restore-QqIfMoved -ErrorAction SilentlyContinue) { [void](Restore-QqIfMoved) }
+  # 兜底：万一某条提前 return / 抛异常把 QQ 留在了置顶状态，这里一定还原回来
+  if (Get-Command Restore-QqFront -ErrorAction SilentlyContinue) { Restore-QqFront }
   $crash = ($script:skipNote -match '^本轮崩溃')
   $roundStatus = if ($crash) { 'failure' } elseif ($script:QqWheelObstructed -or $script:skipNote) { 'env-skip' } else { 'complete' }
   $round = Finish-QqRoundObservation -Status $roundStatus
   $note = (($script:skipNote + ' ' + $round.note).Trim())
-  Write-RunStatus -Name '采集器-QQ' -Code $(if ($crash) { 1 } else { 0 }) -Note $note
+  if (-not $Peek) { Write-RunStatus -Name '采集器-QQ' -Code $(if ($crash) { 1 } else { 0 }) -Note $note }
   exit $(if ($crash) { 1 } else { 0 })
 }
 while ($true) {
@@ -1807,16 +2586,20 @@ while ($true) {
     $msg = $_.Exception.Message
     if (Test-QqEnvSkip $msg) {
       Log ('本轮跳过（环境条件不满足，不是代码故障）：' + $msg)
-      $script:skipNote = 'QQ 窗口被其他窗口遮挡 → 本轮跳过滚动（把 QQ 露出来即可恢复）'
+      $script:skipNote = if ($msg -match 'INPUT_BUSY') { '另一采集器正在操作鼠标（输入被占用）→ 本轮跳过，不是故障' } else { 'QQ 窗口被其他窗口遮挡 → 本轮跳过滚动（把 QQ 露出来即可恢复）' }
     } else {
       Log ('本轮崩溃：' + $msg); $script:skipNote = '本轮崩溃：' + $msg
     }
+    # 2026-11-24：中断前把本轮**已经确认**的记录照常落盘（与 -Once 分支一致）
+    try { [void](Write-QqAbortRecords -Peek:$Peek) } catch { Log ('  兜底写记录失败：' + $_.Exception.Message) }
   }
+  # 兜底：每轮结束都把"临时置顶"还原（-Once 分支另有一处）
+  if (Get-Command Restore-QqFront -ErrorAction SilentlyContinue) { Restore-QqFront }
   $crash = ($script:skipNote -match '^本轮崩溃')
   $roundStatus = if ($crash) { 'failure' } elseif ($script:QqWheelObstructed -or $script:skipNote) { 'env-skip' } else { 'complete' }
   $round = Finish-QqRoundObservation -Status $roundStatus
   $note = (($script:skipNote + ' ' + $round.note).Trim())
-  Write-RunStatus -Name '采集器-QQ' -Code $(if ($crash) { 1 } else { 0 }) -Note $note
+  if (-not $Peek) { Write-RunStatus -Name '采集器-QQ' -Code $(if ($crash) { 1 } else { 0 }) -Note $note }
   Start-Sleep -Seconds $Interval
 }
 # ↑ 写在**入口这一层**：不管走 Maa / 屏幕模式 / Maa 失败回退 / 崩溃，每轮都会留下状态记录

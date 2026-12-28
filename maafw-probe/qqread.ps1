@@ -114,13 +114,17 @@ function Get-QqShot {
     .SYNOPSIS  后台截一张 QQ 窗口图（用 ctx 里已连接的控制器）
     .OUTPUTS   @{ ok; path; w; h; rows(OCR) }
   #>
-  param([Parameter(Mandatory = $true)]$Ctx, [string]$Path, [switch]$NoOcr)
+  param([Parameter(Mandatory = $true)]$Ctx, [string]$Path, [switch]$NoOcr, [double]$OcrUpscale = 1.0)
   if (-not $Path) { $Path = Join-Path ([System.IO.Path]::GetTempPath()) ('qqshot-{0}.png' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))) }
   $s = Get-MaaShot -Hwnd $Ctx.win.hwnd -Path $Path -Controller $Ctx.ctrl
   if (-not $s.ok) { return [pscustomobject]@{ ok = $false; path = $Path; w = 0; h = 0; rows = @() } }
   $Ctx.captureW = $s.w; $Ctx.captureH = $s.h; $Ctx.lastShotPath = $Path
   $rows = @()
-  if (-not $NoOcr) { $rows = @(Invoke-WxOcr -Path $Path -Scale 1) }
+  if (-not $NoOcr) {
+    # 2026-12-28：只有聊天正文需要放大（列表行字大，1× 就够，省时间）
+    $up = if ($OcrUpscale -gt 1.01) { [double]$OcrUpscale } else { 1.0 }
+    $rows = @(Invoke-WxOcr -Path $Path -Scale 1 -Upscale $up)
+  }
   return [pscustomobject]@{ ok = $true; path = $Path; w = $s.w; h = $s.h; rows = $rows }
 }
 
@@ -344,6 +348,11 @@ function Test-QqHeaderExact {
   $strip = { param($s)
     $t = ([string]$s -replace '\s', '')
     $t = $t -replace '[（(][^）)]*[）)]', ''     # 去掉**所有**括号段（群人数/官方/届别标注）
+    $t = $t -replace '某学校一(?=智能体)', '某学校'     # OCR 把连接符识别成“一”时仅对该群名归一化
+    $t = $t -replace '[：:，。、．·•（）()\[\]【】\-—_~]', ''
+    # 入学年份的四位/两位写法及可选“级”，仅在完整班级标题中统一。
+    $t = $t -replace '^20(\d{2})级?(?=示例群A\d+班)', '$1'
+    $t = $t -replace '^(\d{2})级(?=示例群A\d+班)', '$1'     # 统一 OCR/配置中的连接符
     return $t
   }
   $a = & $strip $Name; $b = & $strip $Pattern

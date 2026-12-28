@@ -36,6 +36,31 @@ try {
   $r = Get-QqCoverageHealth -Path $tmp -WindowHours 24 -MissStreakThreshold 2 -Now $now
   Assert ($r.level -eq 'green' -and $r.detail -match 'A 1/1（100%）') 'Complete coverage must be green'
 
+  # 2026-12-02：QQ 收进托盘时整轮 env-skip —— 既不算覆盖轮次也不算漏读，
+  #   原来只报"没有完整轮次"，看不出"其实一直在跳过"。这两条锁住新加的点名。
+  $trayOnly = @(
+    '{"schema":1,"at":"2026-11-04T07:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T08:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T09:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T10:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}'
+  )
+  [System.IO.File]::WriteAllLines($tmp, $trayOnly, (New-Object System.Text.UTF8Encoding($false)))
+  $r = Get-QqCoverageHealth -Path $tmp -WindowHours 24 -MissStreakThreshold 2 -Now $now
+  Assert ($r.level -eq 'yellow') 'Tray-only history must stay yellow'
+  Assert ($r.detail -match '最近连续 4 轮都是环境跳过') 'Tail env-skip streak must be named when there is no coverage round'
+
+  $tailSkipLines = @(
+    '{"schema":1,"at":"2026-11-04T09:00:00+08:00","status":"complete","groups":["A"],"success":["A"],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T10:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T11:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}',
+    '{"schema":1,"at":"2026-11-04T12:00:00+08:00","status":"env-skip","groups":["A"],"success":[],"missed":[]}'
+  )
+  [System.IO.File]::WriteAllLines($tmp, $tailSkipLines, (New-Object System.Text.UTF8Encoding($false)))
+  $r = Get-QqCoverageHealth -Path $tmp -WindowHours 24 -MissStreakThreshold 2 -Now $now
+  Assert ($r.level -eq 'yellow') 'Trailing env-skip after a good round must not stay green'
+  Assert ($r.detail -match '最近连续 3 轮环境跳过') 'Trailing env-skip must be named'
+  Assert ($r.detail -match 'A 1/1（100%）') 'The one real round must still be reported'
+
   [System.IO.File]::WriteAllText($tmp, '{bad json', (New-Object System.Text.UTF8Encoding($false)))
   $r = Get-QqCoverageHealth -Path $tmp -WindowHours 24 -MissStreakThreshold 2 -Now $now
   Assert ($r.level -eq 'yellow' -and $r.detail -match '无法解析') 'Malformed history should be yellow, not silent'
@@ -44,7 +69,7 @@ try {
     $b = [System.IO.File]::ReadAllBytes($p)
     Assert ($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191) ('Missing BOM: ' + $p)
   }
-  Write-Host 'PASS: QQ coverage rate, skip/failure denominator, miss streak, malformed history, BOM.'
+  Write-Host 'PASS: QQ coverage rate, skip/failure denominator, miss streak, tray env-skip streak, malformed history, BOM.'
 } finally {
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 }

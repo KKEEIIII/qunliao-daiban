@@ -152,6 +152,23 @@ Check '时间列坏掉：line 仍然可读' $recsBad[0].line '坏时间列'
 
 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 
+# QQ 历史页不得因一条复用的昵称/UI 文本就提前停扫。
+$tokens=$null; $errors=$null
+$qqAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '采集器-QQ.ps1'),[ref]$tokens,[ref]$errors)
+if ($errors.Count -gt 0) { throw 'QQ collector parse failed' }
+$boundaryFn=$qqAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-QqHistoryTextBoundary'},$true)
+if (-not $boundaryFn) { throw 'QQ history text boundary helper missing' }
+. ([scriptblock]::Create($boundaryFn.Extent.Text))
+$historyAnchors=@('昵称显示在群聊历史', '上一次记录的独立消息正文', '群聊成员5')
+Check 'QQ 锚点：单条旧文本不得阻止历史补扫' (Test-QqHistoryTextBoundary -Lines @('昵称显示在群聊历史','一条新消息') -Anchors $historyAnchors) $false
+Check 'QQ 锚点：两条独立长文本命中才算旧边界' (Test-QqHistoryTextBoundary -Lines @('昵称显示在群聊历史','上一次记录的独立消息正文') -Anchors $historyAnchors) $true
+Check 'QQ 锚点：短 UI 标签不算第二条' (Test-QqHistoryTextBoundary -Lines @('昵称显示在群聊历史','群聊成员5') -Anchors $historyAnchors) $false
+Check 'QQ 锚点：旧文件仅有一条可用记录不得提前停止' (Test-QqHistoryTextBoundary -Lines @('昵称显示在群聊历史') -Anchors @('昵称显示在群聊历史')) $false
+# 首屏即使命中两条文本，也不能据此宣称“没有新消息”并把补扫次数清零。
+$qqCollector = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '采集器-QQ.ps1'), [System.Text.Encoding]::UTF8)
+Check 'QQ 锚点：首屏只允许可靠时间边界跳过补扫' ([bool]($qqCollector -match 'if \(-not \$preHit -or \$qqNoNewByTime\) \{ \$histN = 0 \}')) $true
+Check 'QQ 锚点：首屏不得用文本命中清零补扫次数' ([bool]($qqCollector -match 'if \(-not \$preHit -or \$qqAnchorHitFirst -or \$qqNoNewByTime\)')) $false
+
 Write-Host ''
 if ($script:fail -eq 0) {
   Write-Host ('===== 全部通过（{0} 项）=====' -f $script:pass)

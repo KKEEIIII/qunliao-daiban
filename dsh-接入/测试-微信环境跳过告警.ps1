@@ -13,8 +13,10 @@ $block = $sourceText.Substring($start, $end - $start)
 Assert ($block -match '\$envSkips = @\(\)') 'Environment skip accumulator not present'
 Assert ($block -match '\$envSkips\.Count -gt 0') 'Environment skip is not reported yellow'
 Assert ($block -match '\[string\]\$v\.note -match ''\^环境跳过：''') 'Legacy environment-skip note fallback missing'
+# 2026-12-02：QQ 采集器收进托盘时也写 env-skip，必须同样点亮黄灯（原来只认采集器-微信）
+Assert ($block -match "-or \`$nm -eq '采集器-QQ'") 'QQ env-skip is not covered by the run-status check'
 foreach ($p in @($source, $PSCommandPath)) {
   $b = [System.IO.File]::ReadAllBytes($p)
   Assert ($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191) ('Missing BOM: ' + $p)
 }
-Write-Host 'PASS: WeChat env-skip status is detected and yellow, including legacy note-only status.'
+Write-Host 'PASS: WeChat and QQ env-skip status are detected and yellow, including legacy note-only status.'

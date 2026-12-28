@@ -82,6 +82,47 @@ function Compress-Detail([string]$d) {
 }
 
 # 汇总 QQ 轮次 JSONL：只有 status=complete 计入覆盖率/连续漏读；env-skip 与 failure 不算一次漏读。
+function Get-AnchorHealth {
+  # 2026-12-05：锚点可观测。采集器每群写一行 anchor-state.tsv
+  #   （ts / qq|wx / group / hit / screens / time / saved）。
+  # 这里做最粗的一条：近 N 小时有没有"成功保存过锚点"；没有就黄灯。
+  param([string]$Path, [int]$WindowHours = 24, [datetime]$Now = [datetime]::MinValue)
+  if ($Now -eq [datetime]::MinValue) { $Now = Get-Date }
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return [pscustomobject]@{ level = 'green'; detail = '尚无锚点状态记录（首次采集后生成）' }
+  }
+  $rows = @()
+  foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $p = $line -split "`t"
+    if ($p.Count -lt 7) { continue }
+    $at = [datetime]::MinValue
+    if (-not [datetime]::TryParse($p[0], [ref]$at)) { continue }
+    $rows += [pscustomobject]@{ at = $at; source = $p[1]; group = $p[2]; saved = ($p[6] -eq 'True') }
+  }
+  if ($rows.Count -eq 0) { return [pscustomobject]@{ level = 'green'; detail = '尚无锚点状态记录（首次采集后生成）' } }
+  $cut = $Now.AddHours(-$WindowHours)
+  $recent = @($rows | Where-Object { $_.at -ge $cut })
+  if ($recent.Count -eq 0) {
+    return [pscustomobject]@{ level = 'yellow'; detail = ('近 {0} 小时没有锚点状态记录（采集器没跑或没写）' -f $WindowHours) }
+  }
+  $savedGroups = @($recent | Where-Object { $_.saved } | ForEach-Object { $_.source + '|' + $_.group } | Select-Object -Unique)
+  if ($savedGroups.Count -eq 0) {
+    return [pscustomobject]@{ level = 'yellow'; detail = ('近 {0} 小时没有一条锚点成功保存（锚点可能没前进）' -f $WindowHours) }
+  }
+  # 逐群看"最近一轮"是否保存：某群一直 saved=False 就点名（比只看全局更准）。
+  $latest = @{}
+  foreach ($r in $recent) {
+    $k = $r.source + '|' + $r.group
+    if (-not $latest.ContainsKey($k) -or $r.at -gt $latest[$k].at) { $latest[$k] = $r }
+  }
+  $stale = @($latest.Keys | Where-Object { -not $latest[$_].saved })
+  if ($stale.Count -gt 0) {
+    return [pscustomobject]@{ level = 'yellow'; detail = ('近 {0} 小时这些群最近一轮没有保存锚点：{1}' -f $WindowHours, (($stale | Select-Object -First 5) -join '、')) }
+  }
+  return [pscustomobject]@{ level = 'green'; detail = ('近 {0} 小时 {1} 个群保存过锚点' -f $WindowHours, $savedGroups.Count) }
+}
+
 function Get-QqCoverageHealth {
   param(
     [string]$Path,
@@ -107,10 +148,18 @@ function Get-QqCoverageHealth {
       $rows += [pscustomobject]@{ at = $at; status = [string]$r.status; groups = $groups; success = $success; missed = $missed }
     }
     $rows = @($rows | Sort-Object at)
+    # 2026-12-02：尾部连续 env-skip 计数 —— QQ 收进托盘时整轮跳过，它既不算覆盖轮次也不算漏读，
+    #   于是黄灯只说"没有完整轮次"，看不出"其实一直在跳过"。单独数出来，下面点名。
+    $tailSkip = 0
+    for ($i = $rows.Count - 1; $i -ge 0; $i--) {
+      if ($rows[$i].status -eq 'env-skip') { $tailSkip++ } else { break }
+    }
     $cutoff = $Now.AddHours(-$WindowHours)
     $recent = @($rows | Where-Object { $_.status -eq 'complete' -and $_.at -ge $cutoff })
     if ($recent.Count -eq 0) {
-      return [pscustomobject]@{ level = 'yellow'; detail = ('近 {0} 小时没有完整 QQ 覆盖轮次（环境跳过/失败不计覆盖）' -f $WindowHours) }
+      $noCovDetail = ('近 {0} 小时没有完整 QQ 覆盖轮次（环境跳过/失败不计覆盖）' -f $WindowHours)
+      if ($tailSkip -gt 0) { $noCovDetail += ('；最近连续 {0} 轮都是环境跳过（QQ 多半在托盘里）' -f $tailSkip) }
+      return [pscustomobject]@{ level = 'yellow'; detail = $noCovDetail }
     }
     $groupSet = @{}
     foreach ($round in $recent) { foreach ($g in $round.groups) { if ($g) { $groupSet[$g] = $true } } }
@@ -135,6 +184,9 @@ function Get-QqCoverageHealth {
       }
       $allGroups[$g] = $streak
       if ($streak -ge $MissStreakThreshold) { $warnings += ('{0} 连续漏读 {1} 轮' -f $g, $streak) }
+    }
+    if ($tailSkip -ge 3) {
+      $warnings += ('最近连续 {0} 轮环境跳过（QQ 多半在托盘里；采集器会先尝试唤出主面板）' -f $tailSkip)
     }
     $level = if ($warnings.Count -gt 0) { 'yellow' } else { 'green' }
     $detail = ('近 {0} 小时完整轮次 {1} 轮；逻辑群成功率：{2}' -f $WindowHours, $recent.Count, ($summaries -join '；'))
@@ -394,7 +446,9 @@ if ($rounds.Count -eq 0) {
   $roundsAgeMin = if ($null -ne $lastRoundTs) { [int]((Get-Date) - $lastRoundTs).TotalMinutes } else { -1 }
   $roundsStale = ($roundsAgeMin -ge 0 -and $roundsAgeMin -gt $StaleMinutes)
 
-  if ($roundsStale) {
+  if ($roundsStale -and $rounds[-1] -notmatch $FailPattern) {
+    Add-Check '模型观测' 'green' ("当前空闲；最近一次调用成功（{0} 分钟前），未进行新的接口探测：{1}" -f $roundsAgeMin, ($rounds[-1] -replace '^\s*\[[^\]]+\]\s*', ''))
+  } elseif ($roundsStale) {
     # 最近一次轮次结论已经是 $roundsAgeMin 分钟前了 —— 那批失败行**不代表当前状态**：
     # 插件只在"有新采集记录"时才写日志，所以"很久没新行"本身是正常的（没新消息）。
     # 这时不该报红灯（会让用户以为还没修好），最多黄灯提示一下。
@@ -678,7 +732,7 @@ if (Test-Path -LiteralPath $rsFile) {
         $at = [datetime]::MinValue
         $ok = [datetime]::TryParse([string]$v.at, [ref]$at)
         if ([int]$v.code -ne 0) { $bad += ("{0}={1}（{2}）" -f $nm, $v.code, $v.note) }
-        elseif ($nm -eq '采集器-微信' -and (($v.PSObject.Properties['kind'] -and [string]$v.kind -eq 'env-skip') -or [string]$v.note -match '^环境跳过：')) { $envSkips += ("{0}环境跳过（{1}）" -f $nm, $v.note) }
+        elseif (($nm -eq '采集器-微信' -or $nm -eq '采集器-QQ') -and (($v.PSObject.Properties['kind'] -and [string]$v.kind -eq 'env-skip') -or [string]$v.note -match '^环境跳过：')) { $envSkips += ("{0}环境跳过（{1}）" -f $nm, $v.note) }
         elseif ($ok -and ((Get-Date) - $at).TotalHours -gt 6) { $stale += ("{0}（{1:HH:mm}）" -f $nm, $at) }
         continue
       }
@@ -760,6 +814,10 @@ if ($qqCoverage.level -ne 'green') {
   } catch { }
 }
 Add-Check 'QQ覆盖' $qqCoverage.level $qqDetail
+# ---------- 5d. 锚点状态（2026-12-05） ----------
+$anchorStateFile = Join-Path $ws 'wx-采集器\state\anchor-state.tsv'
+$anchorHealth = Get-AnchorHealth -Path $anchorStateFile -WindowHours 24
+Add-Check '锚点状态' $anchorHealth.level $anchorHealth.detail
 
 # ---------- 6. 待办概览 ----------
 $todoFile = Join-Path $ws '群聊待办\todos.json'
@@ -825,6 +883,29 @@ foreach ($f in @($pluginLog, $remLog, $logFile)) {
     }
   }
 }
+# 2026-12-10：prefilter-dropped.jsonl / stale-dropped.jsonl / anchor-state.tsv 轮转
+$droppedLogs = @(
+  (Join-Path $ws '群聊待办\prefilter-dropped.jsonl'),
+  (Join-Path $ws '群聊待办\stale-dropped.jsonl')
+)
+foreach ($f in $droppedLogs) {
+  if (Test-Path -LiteralPath $f) {
+    if ((Get-Item -LiteralPath $f).Length -gt 1MB) {
+      (Get-Content -LiteralPath $f -Encoding UTF8 -Tail 2000) | Set-Content -LiteralPath $f -Encoding UTF8
+      $rolled++
+    }
+  }
+}
+# anchor-state.tsv：保留最近 7 天
+$anchorTsv = Join-Path $ws 'wx-采集器\state\anchor-state.tsv'
+if (Test-Path -LiteralPath $anchorTsv) {
+  $cut7 = (Get-Date).AddDays(-7)
+  $lines = @(Get-Content -LiteralPath $anchorTsv -Encoding UTF8)
+  $keep = @($lines | Where-Object {
+    $p = $_ -split "`t"; $at = [datetime]::MinValue; [datetime]::TryParse($p[0], [ref]$at) -and $at -ge $cut7
+  })
+  if ($keep.Count -lt $lines.Count) { $keep | Set-Content -LiteralPath $anchorTsv -Encoding UTF8; $rolled++ }
+}
 Add-Check '日常维护' 'green' ("清理 30 天前采集文件 {0} 个、老截图 {1} 张、滚动日志 {2} 个" -f $removedSpoil, $removedShots, $rolled)
 
 # ---------- 6.6 脚本编码：安装目录里的 .ps1 必须都带 UTF-8 BOM ----------
@@ -835,7 +916,13 @@ $noBomScripts = @()
 $bomPollution = @()
 $vbsWithBom = @()
 try {
-  foreach ($sf in (Get-ChildItem -LiteralPath $ws -Recurse -File -ErrorAction SilentlyContinue |
+  # 仅检查本项目的运行链；共享工作区中的其他项目由各自维护编码。
+  $encodingFiles = @(Get-ChildItem -LiteralPath $ws -File -ErrorAction SilentlyContinue)
+  foreach ($relative in @('dsh-接入','wx-采集器','maafw-probe','dsh-msg-memo','群聊待办','发布')) {
+    $ownedDir = Join-Path $ws $relative
+    if (Test-Path -LiteralPath $ownedDir) { $encodingFiles += @(Get-ChildItem -LiteralPath $ownedDir -Recurse -File -ErrorAction SilentlyContinue) }
+  }
+  foreach ($sf in ($encodingFiles |
       Where-Object { $_.FullName -notmatch '\\(node_modules|\.git|logs|spool|fixtures)\\' -and $_.Extension -in @('.ps1', '.json', '.mjs', '.js', '.md', '.txt', '.yml', '.vbs', '.cmd') })) {
     $sb = [System.IO.File]::ReadAllBytes($sf.FullName)
     $hasBom = ($sb.Length -ge 3 -and $sb[0] -eq 0xEF -and $sb[1] -eq 0xBB -and $sb[2] -eq 0xBF)

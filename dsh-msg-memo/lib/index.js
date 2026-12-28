@@ -9,7 +9,7 @@
  *
  * @module @local/dsh-msg-memo
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +20,57 @@ export const inject = ['llm']
 
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = join(here, '..')
+
+/**
+ * 置信度闸门（2026-11-16 提成配置项 `confirmBelow`，默认 0.6）。
+ * 低于闸门的条目落 `pending_confirm`，只出现在 MEMO 的「待确认」分组、不进主清单，
+ * 但**不丢弃**——用户随时可以在控制台里确认或忽略。模型自评本来就不稳（招募类 0.5~0.7），
+ * 所以这条线要能按需要调，而不是散落在两处写死。
+ */
+let confirmBelow = 0.6
+function setConfirmBelow(v) {
+  const n = Number(v)
+  if (Number.isFinite(n) && n > 0 && n <= 1) confirmBelow = n
+}
+
+/**
+ * OCR 错字修正表（2026-11-16 加）。
+ * 为什么需要：这套 OCR 的主要失败模式是「偏旁被拆成独立字符」——`管畦员`/`群芏`/`培讠川`/
+ *   `月亻见频`/`星醭三`，实测 43% 的采集记录含这类错字（884 处）。模型虽然被要求"按语义纠正"，
+ *   但错字密度高时它会漏读关键字段（时间、地点、人数）——实测 11-14 那批 7 条记录抽 0 条。
+ * 做法：确定性字符串替换，**只修错字，不删词、不推测**。
+ * ⚠️ 原始 OCR 文本在 spool 里不受影响（这里只改送模型的副本），需要核对时可回去看原文。
+ */
+let ocrFixCache = null
+function loadOcrFixes() {
+  if (ocrFixCache) return ocrFixCache
+  ocrFixCache = []
+  try {
+    const p = join(pluginRoot, 'ocr-修正表.json')
+    if (existsSync(p)) {
+      const cfg = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
+      const rules = Array.isArray(cfg?.rules) ? cfg.rules : []
+      ocrFixCache = rules
+        .filter((r) => r && typeof r.from === 'string' && r.from && typeof r.to === 'string')
+        .map((r) => [r.from, r.to])
+        .sort((a, b) => b[0].length - a[0].length)   // 长规则优先，避免短规则吃掉长规则的一部分
+    }
+  } catch (error) {
+    console.warn('[dsh-msg-memo] ocr-修正表.json 读取失败，跳过 OCR 修正：', error?.message ?? error)
+  }
+  return ocrFixCache
+}
+
+/** 应用 OCR 修正：纯字符串替换，无正则、无推测 */
+export function applyOcrFixes(text) {
+  const rules = loadOcrFixes()
+  if (rules.length === 0) return String(text ?? '')
+  let s = String(text ?? '')
+  for (const [from, to] of rules) {
+    if (s.includes(from)) s = s.split(from).join(to)
+  }
+  return s
+}
 
 /** 最近一次 buildPrompt 里"消息段"的体积统计（给离线试跑工具用） */
 let promptStats = { raw: 0, groups: 0, deduped: 0, chars: 0 }
@@ -48,7 +99,7 @@ export function buildPromptLegacy(records, cfg = {}, existing = []) {
     return { chat: r.chat, preview: r.preview }
   })
   const priorOpen = (Array.isArray(existing) ? existing : [])
-    .filter((it) => !['done', 'ignored'].includes(String(it?.status)))
+    .filter((it) => !['done', 'ignored', 'deleted'].includes(String(it?.status)))
     .slice(-40)
     .map((it) => ({ title: String(it?.title ?? ''), 群: String(it?.chat ?? it?.source?.chat ?? '') }))
   const out = [
@@ -57,7 +108,8 @@ export function buildPromptLegacy(records, cfg = {}, existing = []) {
     '',
     '输出要求：只输出一个 JSON 对象，不要解释、不要 markdown 代码块，格式必须是：',
     '{"todos":[{"title":"事项","who":"负责人或空","due":"ISO8601 或 null","due_kind":"absolute|relative|none",' +
-      '"priority":"high|normal|low","confidence":0.0,"chat":"来源群","sender":"发言人","evidence":"原文句子"}]}',
+      '"priority":"high|normal|low","confidence":0.0,"chat":"来源群","sender":"发言人","evidence":"原文句子",' +
+      '"msgDate":"YYYY-MM-DD 或 null（这条待办依据的消息本身的发送日期，不是截止时间）"}]}',
     '',
     ...(priorOpen.length > 0
       ? ['已知未完成待办（**已经在清单里了，不要把同一件事再输出一次**）：', JSON.stringify(priorOpen, null, 0), '']
@@ -117,8 +169,13 @@ function readJson(path, fallback) {
   }
 }
 
+// 2026-12-10：原子写——先写临时文件再 rename，防止 DSH 被杀时 todos.json 写一半。
+// 和 wxlib 的 Save-ChatAnchors 同一套思路。
 function writeJson(path, value) {
-  writeFileSync(path, JSON.stringify(value, null, 2), 'utf8')
+  const tmp = path + '.tmp-' + process.pid
+  writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8')
+  try { renameSync(tmp, path) }
+  catch { try { copyFileSync(tmp, path); rmSync(tmp, { force: true }) } catch { /* 最后兜底 */ } }
 }
 
 const norm = (s) => String(s ?? '').replace(/\s+/g, '')
@@ -190,9 +247,40 @@ function mentionList(cfg) {
   return _aliasCache
 }
 
+// 2026-12-28：OCR 乱码/群资料噪声过滤。
+// 观察：QQ 正文小字 OCR 常把字读成偏旁（亻讠氵扌…），还会把群资料页的
+//   "群聊成员 / 群相册 / 视频号 / 进群备注" 当消息。判据保守：只丢明显是 UI/偏旁/纯符号的行，
+//   不碰正常中文消息；如果一条记录只剩这些行，isCandidateRecord 会返回 ocr-noise 不送模型。
+function isOcrNoiseLine(line) {
+  const s = String(line ?? '').replace(/\s+/g, '')
+  if (s.length < 4) return false
+  if (/群聊成员|群成员|群相册|视频号|群公告|修改群昵称|群昵称|加入群聊|进群.*备注|请备注/.test(s)) return true
+  if (/^(群主|管理员)/.test(s)) return true
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length
+  if (cjk < 3) return false
+  const radicals = (s.match(/[亻讠氵扌纟阝刂忄灬丶丿亅冫丬爫罒钅饣]/g) || []).length
+  if (radicals / cjk >= 0.2) return true
+  const symbols = (s.match(/[《》「」『』【】\[\]{}<>|=_~^*#`]/g) || []).length
+  if (symbols / s.length >= 0.3) return true
+  return false
+}
+function cleanOcrText(text) {
+  const lines = String(text ?? '').split('\n')
+  const kept = []
+  for (const ln of lines) {
+    const s = ln.trim()
+    if (!s) continue
+    if (isOcrNoiseLine(s)) continue
+    kept.push(s)
+  }
+  return kept.join('\n')
+}
+
 // 一条记录是否值得送模型：返回 { keep, hits }
 function isCandidateRecord(record, cfg) {
-  const text = String(record?.text ?? record?.preview ?? '').replace(/\s+/g, '')
+  const raw = String(record?.text ?? record?.preview ?? '')
+  const cleaned = record?.kind === 'preview' ? raw : cleanOcrText(raw)
+  const text = cleaned.replace(/\s+/g, '')
   if (!text) return { keep: false, hits: ['empty'] }
   const lower = text.toLowerCase()
   const hits = []
@@ -340,7 +428,7 @@ function findSupersetTarget(title, chat, due, items) {
   const na = normLoose(title)
   if (na.length < 4) return -1
   return items.findIndex((it) => {
-    if (['done', 'ignored'].includes(String(it?.status))) return false
+    if (['done', 'ignored', 'deleted'].includes(String(it?.status))) return false
     if (!sameChatLoose(chat, it?.chat ?? it?.source?.chat ?? '')) return false
     if (!sameDueExact(due, it?.due)) return false
     const nb = normLoose(it?.title)
@@ -364,7 +452,7 @@ function itemWhenMs(it) {
 
 function isRecentDone(it, days = RECENT_DONE_DAYS) {
   const st = String(it?.status ?? '')
-  if (st !== 'done' && st !== 'ignored') return false
+  if (!['done', 'ignored', 'deleted'].includes(st)) return false
   const w = itemWhenMs(it)
   return Number.isFinite(w) && Date.now() - w <= days * 86400000
 }
@@ -470,18 +558,23 @@ function compactRecords(records) {
       groups.set(key, g)
     }
     g.n += 1
-    const marker = norm(text)
+    // OCR 错字修正放在去重之前：修正后更接近真实文本，近似重复能合并得更好。
+    const fixed = cleanOcrText(applyOcrFixes(text))
+    if (norm(fixed).length < 4) { g.n -= 1; continue }   // 整条都是 OCR 乱码/群资料 → 不送模型
+    const marker = norm(fixed)
     if (g.seen.has(marker)) {
       g.deduped += 1
       continue
     }
     g.seen.add(marker)
-    g.texts.push(text.slice(0, 4000))
+    g.texts.push(fixed.slice(0, 4000))
   }
-  const out = [...groups.values()].map((g) => {
-    const { seen, ...rest } = g
-    return rest
-  })
+  const out = [...groups.values()]
+    .filter((g) => g.texts.length > 0)
+    .map((g) => {
+      const { seen, ...rest } = g
+      return rest
+    })
   return {
     groups: out,
     raw: records.length,
@@ -537,7 +630,7 @@ function buildPrompt(records, cfg, existing) {
   // （实测：同一个群重采一次，模型会把"参加示例部门见面会及培训"改写成"参加示例部门新生见面会暨第一次培训"）
   // 只给 title/群/due：**不带 evidence**（那是给人看的核对材料，一条上百字，40 条就是几千字白烧）。
   const priorOpen = (Array.isArray(existing) ? existing : [])
-    .filter((it) => !['done', 'ignored'].includes(String(it?.status)))
+    .filter((it) => !['done', 'ignored', 'deleted'].includes(String(it?.status)))
     .slice(-40)
     .map((it) => ({
       title: String(it?.title ?? ''),
@@ -563,6 +656,7 @@ function buildPrompt(records, cfg, existing) {
     '输出要求：只输出一个 JSON 对象，不要解释、不要 markdown 代码块，格式必须是：',
     '{"todos":[{"title":"事项","who":"负责人或空","due":"ISO8601 或 null","due_kind":"absolute|relative|none",' +
       '"priority":"high|normal|low","confidence":0.0,"chat":"来源群","sender":"发言人","evidence":"原文句子",' +
+      '"msgDate":"YYYY-MM-DD 或 null（这条待办依据的消息本身的发送日期，不是截止时间）",' +
       '"reason":"为什么认为这是待办（一句话，人工核对用）"}]}',
     '',
     ...(priorOpen.length > 0
@@ -614,27 +708,153 @@ function extractJson(text) {
 }
 
 async function callModel(ctx, cfg, prompt) {
-  let text = ''
-  const started = Date.now()
-  const stream = ctx.llm.stream({
-    provider: cfg.provider,
-    model: cfg.model,
-    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-  })
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error(`模型调用超时（${cfg.timeoutMs}ms）`)), cfg.timeoutMs).unref?.(),
-  )
-  const consume = (async () => {
-    for await (const chunk of stream) {
-      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-    }
-    return text
-  })()
-  const result = await Promise.race([consume, timeout])
-  return { text: result ?? text, ms: Date.now() - started }
+  // 2026-12-10：加一次重试——瞬时网络抖动不该浪费一整轮（10 分钟）。
+  const doCall = async () => {
+    let text = ''
+    const started = Date.now()
+    const stream = ctx.llm.stream({
+      provider: cfg.provider,
+      model: cfg.model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+    })
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`模型调用超时（${cfg.timeoutMs}ms）`)), cfg.timeoutMs).unref?.(),
+    )
+    const consume = (async () => {
+      for await (const chunk of stream) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      }
+      return text
+    })()
+    const result = await Promise.race([consume, timeout])
+    return { text: result ?? text, ms: Date.now() - started }
+  }
+  try { return await doCall() }
+  catch (first) {
+    await new Promise((r) => setTimeout(r, 30000))
+    try { return await doCall() }
+    catch { throw first }
+  }
 }
 
-function mergeTodos(existing, incoming, records, onSkip) {
+/**
+ * 「消息本身的发送日期」过滤（2026-11-16 加）。
+ * 为什么：采集器每轮把当前聊天屏整屏当新记录写进 spool，同一屏里的老消息会被反复重新抽取，
+ *   于是删掉/归档的旧事项会以"新待办"的身份长回来（用户 2026-11-16 明确要求按发送日期拦掉）。
+ * 做法：模型按 prompt 要求输出 `msgDate`（这条待办依据的消息**发送日期**，不是截止时间），
+ *   这里按日历天算年龄，**同时**要求"没有仍然有效的未来截止时间"，两个条件都满足才丢弃：
+ *   - 11-11 发、11-21 截止的运动会通知 → 老消息但有未来 due，**保留**（不能误杀）
+ *   - 10-26 发、"明天交材料" → 老消息且 due 已过期 → **丢弃**
+ * `msgDate` 缺失/解析不出来 → 按老行为保留（不猜、不误杀）。
+ */
+let maxMessageAgeDays = 3
+function setMaxMessageAgeDays(v) {
+  const n = Number(v)
+  if (Number.isFinite(n) && n >= 0) maxMessageAgeDays = n   // <=0 表示关闭这条过滤
+}
+
+/** 解析模型给的 msgDate；支持 2026-11-14 / 11月14日 / 今天 / 昨天 / 前天 */
+function parseMessageDate(v) {
+  const s = String(v ?? '').trim()
+  if (!s || s === 'null') return null
+  const now = new Date()
+  const at = (y, m, d) => {
+    const r = new Date(y, m - 1, d)
+    if (Number.isNaN(r.getTime())) return null
+    if (r.getDate() !== d) return null   // 2026-02-30 这种非法日期不要悄悄滚到 3 月
+    return r
+  }
+  let m = s.match(/(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})/)
+  if (m) return at(Number(m[1]), Number(m[2]), Number(m[3]))
+  m = s.match(/^(\d{1,2})\s*[-/月]\s*(\d{1,2})/)
+  if (m) return at(now.getFullYear(), Number(m[1]), Number(m[2]))
+  const day = 86400000
+  if (s.includes('前天')) { const d = new Date(now.getTime() - 2 * day); return at(d.getFullYear(), d.getMonth() + 1, d.getDate()) }
+  if (s.includes('昨天')) { const d = new Date(now.getTime() - day); return at(d.getFullYear(), d.getMonth() + 1, d.getDate()) }
+  if (s.includes('今天') || s.includes('今日')) return at(now.getFullYear(), now.getMonth() + 1, now.getDate())
+  return null
+}
+
+/** 距今多少「日历天」（今天 = 0，昨天 = 1） */
+function messageAgeDays(d) {
+  if (!(d instanceof Date) || Number.isNaN(d.getTime())) return null
+  const now = new Date()
+  const a = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const b = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  return Math.round((b - a) / 86400000)
+}
+
+// ---- 2026-12-05：墓碑 / 已处理证据台账 ----
+// 为什么：物理删除的条目在 todos.json 里没有记录，采集器重读同一段历史时
+//   模型会再抽一次，mergeTodos 没有东西可比对 → 删掉的待办"长回来"。
+// 手段：删除/忽略/完成时写一条墓碑（chat+evidence+title+due+at）；
+//   每条进过模型的候选也记一份 seen-evidence。合并前先查这两份，命中就跳过。
+// TTL：90 天（避免把真正的新一轮任务永久吞掉）；open 撤销时由改状态.mjs 删墓碑。
+const SUPPRESS_TTL_DAYS = 90
+
+function isSuppressedCandidate(t, suppressed) {
+  if (!Array.isArray(suppressed) || suppressed.length === 0) return false
+  const chat = String(t?.chat ?? '')
+  const ev = String(t?.evidence ?? '')
+  const title = normLoose(t?.title)
+  const due = t?.due && String(t.due) !== 'null' ? String(t.due) : null
+  const now = Date.now()
+  for (const s of suppressed) {
+    if (!s || typeof s !== 'object') continue
+    if (!sameChatLoose(chat, s.chat ?? '')) continue
+    const at = Date.parse(String(s.at ?? ''))
+    if (Number.isFinite(at) && now - at > SUPPRESS_TTL_DAYS * 86400000) continue
+    if (ev && s.evidence && evidenceSimilar(ev, s.evidence)) return true
+    const st = normLoose(s.title)
+    if (st.length >= 4 && title.length >= 4 && sameDueExact(due, s.due ?? null) && editDistance(title, st) <= 2) return true
+  }
+  return false
+}
+
+function loadSuppressedList(file) {
+  try {
+    if (!existsSync(file)) return []
+    const doc = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    const raw = Array.isArray(doc) ? doc : doc?.items
+    const arr = Array.isArray(raw) ? raw : []
+    const cutoff = Date.now() - SUPPRESS_TTL_DAYS * 86400000
+    return arr.filter((x) => {
+      const at = Date.parse(String(x?.at ?? ''))
+      return !Number.isFinite(at) || at >= cutoff
+    })
+  } catch { return [] }
+}
+
+function appendSeenEvidence(file, incoming) {
+  try {
+    if (!Array.isArray(incoming) || incoming.length === 0) return
+    const now = new Date().toISOString()
+    const cutoff = Date.now() - SUPPRESS_TTL_DAYS * 86400000
+    let doc = { version: 1, items: [] }
+    if (existsSync(file)) {
+      try {
+        const old = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+        if (old && Array.isArray(old.items)) doc = { version: 1, items: old.items }
+      } catch { }
+    }
+    const key = (x) => normLoose(x?.chat ?? '') + '|' + normLoose(x?.evidence ?? '')
+    const map = new Map()
+    for (const x of doc.items) {
+      const at = Date.parse(String(x?.at ?? ''))
+      if (Number.isFinite(at) && at < cutoff) continue
+      map.set(key(x), x)
+    }
+    for (const t of incoming) {
+      const ev = String(t?.evidence ?? '')
+      if (!ev) continue
+      const item = { chat: String(t?.chat ?? ''), evidence: ev, title: String(t?.title ?? ''), due: t?.due ?? null, at: now }
+      map.set(key(item), item)
+    }
+    writeJson(file, { version: 1, items: [...map.values()] })
+  } catch { }
+}
+
+function mergeTodos(existing, incoming, records, onSkip, suppressed = []) {
   // 注意：PowerShell 的 ConvertTo-Json 会把"只有一个元素的数组"写成对象（丢掉数组外壳）。
   // 所以这里必须容忍 existing.items 是单个对象的情况，否则会把它当成空、把已有待办全丢掉。
   const raw = existing?.items
@@ -642,6 +862,7 @@ function mergeTodos(existing, incoming, records, onSkip) {
   const items = [...prior]
   const seen = new Set(items.map((it) => norm(it?.title) + '|' + norm(it?.chat ?? it?.source?.chat ?? '')))
   let added = 0
+  const stale = []   // 因"消息太旧"被丢弃的条目，供调用方写日志/审计
   const today = new Date()
   const stamp = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, '0')}${String(today.getDate()).padStart(2, '0')}`
   let seq = items.filter((it) => String(it.id ?? '').startsWith(`tg-${stamp}`)).length
@@ -649,9 +870,31 @@ function mergeTodos(existing, incoming, records, onSkip) {
     const title = String(t?.title ?? '').trim()
     if (!title) continue
     const chat = String(t?.chat ?? '').trim()
+    // 2026-12-05：墓碑（删除/忽略/完成时写入）和已处理证据台账。
+    //   物理删除的条目没有任何 todo 可比对，只能靠这里拦住"同一段历史再抽一遍就复活"。
+    if (isSuppressedCandidate(t, suppressed)) {
+      onSkip?.(`已抑制（墓碑/已处理证据）：${title}（群 ${chat}）`)
+      continue
+    }
     const key = norm(title) + '|' + norm(chat)
     if (seen.has(key)) continue
     const dueOf = t?.due && String(t.due) !== 'null' ? String(t.due) : null
+    const msgDateObj = parseMessageDate(t?.msgDate)
+    const msgAge = messageAgeDays(msgDateObj)
+    const msgDateYmd = msgDateObj
+      ? `${msgDateObj.getFullYear()}-${String(msgDateObj.getMonth() + 1).padStart(2, '0')}-${String(msgDateObj.getDate()).padStart(2, '0')}`
+      : null
+    // 老消息不新增：消息发送日期超过 maxMessageAgeDays **且**没有仍然有效的未来截止时间 → 丢弃。
+    // （老消息 + 未来截止时间要保留，例如 11-11 发、11-21 截止的运动会；见 maxMessageAgeDays 注释）
+    if (maxMessageAgeDays > 0 && msgAge !== null && msgAge > maxMessageAgeDays) {
+      const dueTs = dueOf ? new Date(dueOf).getTime() : NaN
+      const hasFutureDue = Number.isFinite(dueTs) && dueTs > Date.now()
+      if (!hasFutureDue) {
+        stale.push({ title, chat, msgDate: msgDateYmd, ageDays: msgAge, due: dueOf, evidence: String(t?.evidence ?? '').slice(0, 400) })
+        onSkip?.(`消息太旧（${msgDateYmd}，${msgAge} 天前 > ${maxMessageAgeDays} 天，且无未来截止时间），不新增：${title}（群 ${chat}）`)
+        continue
+      }
+    }
     // 同一件事、新说法更具体（多了时间/地点）→ 就地升级旧条目，不新增
     const supIdx = findSupersetTarget(title, chat, dueOf, items)
     if (supIdx >= 0) {
@@ -674,7 +917,7 @@ function mergeTodos(existing, incoming, records, onSkip) {
       // 同一条原文：不管那条待办现在是 open / done / ignored，都算重复（最强信号）
       if (evidenceSimilar(ev, it?.evidence)) return true
       const st = String(it?.status ?? '')
-      if (st === 'done' || st === 'ignored') {
+      if (['done', 'ignored', 'deleted'].includes(st)) {
         // 已完成/已忽略：只有在 N 天内、且标题几乎一模一样时才拦，避免把真·新一轮任务吞掉
         if (!isRecentDone(it)) return false
         const ta = normLoose(title)
@@ -687,7 +930,7 @@ function mergeTodos(existing, incoming, records, onSkip) {
       const old = items[dupIdx]
       const st = String(old?.status ?? '')
       // 同一件事给了新的截止时间（改期）：更新旧条目，不新增（已完成的不复活，避免"已办的事"又跳出来）
-      if (st !== 'done' && st !== 'ignored' && dueOf && String(old.due ?? '') !== dueOf) {
+      if (!['done', 'ignored', 'deleted'].includes(st) && dueOf && String(old.due ?? '') !== dueOf) {
         old.due = dueOf
         if (ev) old.evidence = ev
         if (t?.reason) old.reason = String(t.reason)
@@ -709,17 +952,19 @@ function mergeTodos(existing, incoming, records, onSkip) {
       due_kind: String(t?.due_kind ?? (due ? 'absolute' : 'none')),
       priority: String(t?.priority ?? 'normal'),
       confidence,
-      status: confidence < 0.6 ? 'pending_confirm' : 'open',
+      status: confidence < confirmBelow ? 'pending_confirm' : 'open',
       source: { chat, sender: String(t?.sender ?? ''), ts: nowIso(), msgId: '' },
       evidence: String(t?.evidence ?? ''),
       // 模型给的"为什么认为是待办"（prompt-extra.txt 规则 9）：落进 todos.json 供人工核对，
       // 注意**不回喂给模型**（buildPrompt 的已知待办清单只带 title/群），免得白烧 token。
       reason: String(t?.reason ?? ''),
+      // 这条待办依据的消息发送日期（模型报的，已归一化）；排查"老消息怎么又进来了"时直接看这里
+      msgDate: msgDateYmd,
       createdAt: nowIso(),
     })
     added += 1
   }
-  return { items, added }
+  return { items, added, stale }
 }
 
 function renderMemo(items) {
@@ -731,11 +976,12 @@ function renderMemo(items) {
   const localDate = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
   const buckets = { 逾期: [], 今天: [], 本周: [], 以后: [], 待确认: [], 已完成: [] }
   for (const it of items) {
+    if (String(it.status) === 'deleted') continue
     if (['done', 'ignored'].includes(String(it.status))) {
       buckets.已完成.push(it)
       continue
     }
-    if (String(it.status) === 'pending_confirm' || (typeof it.confidence === 'number' && it.confidence < 0.6)) {
+    if (String(it.status) === 'pending_confirm' || (typeof it.confidence === 'number' && it.confidence < confirmBelow)) {
       buckets.待确认.push(it)
       continue
     }
@@ -793,7 +1039,7 @@ function archiveOldTodos(todoDir, afterDays, log) {
   const keep = []
   const move = []
   for (const it of items) {
-    const closed = ['done', 'ignored'].includes(String(it?.status))
+    const closed = ['done', 'ignored', 'deleted'].includes(String(it?.status))
     const ts = it?.closedAt ?? it?.createdAt ?? it?.source?.ts
     const t = ts ? new Date(ts).getTime() : Number.NaN
     if (closed && Number.isFinite(t) && t < cutoff) move.push(it)
@@ -911,7 +1157,25 @@ async function runOnce(ctx, cfg) {
     return { error: 'json-parse', raw: String(text).slice(0, 500) }
   }
   const incoming = Array.isArray(parsed.todos) ? parsed.todos : []
-  const { items, added } = mergeTodos(existing, incoming, pre.kept, log)
+  // 2026-12-05：合并前先查墓碑 + 已处理证据台账；物理删除的条目也能被拦住。
+  const suppressed = [
+    ...loadSuppressedList(join(paths.todoDir, 'suppressed.json')),
+    ...loadSuppressedList(join(paths.todoDir, 'seen-evidence.json')),
+  ]
+  const { items, added, stale } = mergeTodos(existing, incoming, pre.kept, log, suppressed)
+  // 每条进过模型的候选都记一份指纹，下一轮同一段原文再抽出来时直接跳过（TTL 90 天）。
+  appendSeenEvidence(join(paths.todoDir, 'seen-evidence.json'), incoming)
+  if (stale && stale.length > 0) {
+    // 静默丢待办是不允许的：既要日志里看得见，也要落一份可复核的明细
+    try {
+      const staleFile = join(paths.todoDir, 'stale-dropped.jsonl')
+      const ts = nowIso()
+      appendFileSync(staleFile, stale.map((s) => JSON.stringify({ ts, ...s })).join('\n') + '\n', 'utf8')
+    } catch (error) {
+      log(`过旧消息审计写入失败（不影响主流程）：${error?.message ?? error}`)
+    }
+    log(`已跳过 ${stale.length} 条「消息太旧且已无未来截止」的待办（> ${cfg.maxMessageAgeDays ?? 3} 天，明细见 stale-dropped.jsonl）`)
+  }
   writeJson(todosFile, { items, updatedAt: nowIso() })
   writeFileSync(join(paths.todoDir, 'MEMO.md'), renderMemo(items), 'utf8')
   writeJson(paths.cursor, next)
@@ -937,6 +1201,8 @@ async function runOnce(ctx, cfg) {
  */
 export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULTS, ...loadConfig(), ...config }
+  setConfirmBelow(cfg.confirmBelow)
+  setMaxMessageAgeDays(cfg.maxMessageAgeDays ?? 3)
   // ⚠️ 防"空 workspaceDir"（2026-10-15 别的机器上真机复现过）：
   // 安装器早期版本会把 config.json 的 workspaceDir 留成空串 `""`，而 `{...DEFAULTS, ...loadConfig()}`
   // 里空串**不会**回退到默认值（`??` 和展开都不把 "" 当缺省）→ `join('', '群聊待办')` 变成**相对路径** →
@@ -1031,4 +1297,4 @@ export function apply(ctx, config = {}) {
 }
 
 // 给离线测试用（不对外承诺稳定性）
-export const __internals = { mergeTodos, isNearDuplicate, evidenceSimilar, isRecentDone, prefilterRecords, compactRecords }
+export const __internals = { mergeTodos, isNearDuplicate, evidenceSimilar, isRecentDone, prefilterRecords, compactRecords, setConfirmBelow, setMaxMessageAgeDays, parseMessageDate, messageAgeDays, renderMemo, isSuppressedCandidate, loadSuppressedList, appendSeenEvidence, SUPPRESS_TTL_DAYS }

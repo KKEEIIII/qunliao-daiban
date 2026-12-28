@@ -66,8 +66,19 @@ function Acquire-ReminderLock {
     } catch {
       # 锁已存在：如果太久没动（>15 分钟 = 3 个任务周期），认为上次崩了没收尾，抢过来
       $ageMin = 999
-      if (Test-Path -LiteralPath $lockFile) { $ageMin = ((Get-Date) - (Get-Item -LiteralPath $lockFile).LastWriteTime).TotalMinutes }
-      if ($ageMin -gt 15) { Release-ReminderLock; continue }
+      $staleWrite = $null
+      $li = Get-Item -LiteralPath $lockFile -ErrorAction SilentlyContinue
+      if ($li) { $staleWrite = $li.LastWriteTime; $ageMin = ((Get-Date) - $staleWrite).TotalMinutes }
+      if ($ageMin -gt 15) {
+        # ⚠️ 2026-12-15 修：抢锁不能调 Release-ReminderLock —— 它校验归属令牌，只删本实例自己的锁；
+        # 残留旧锁的令牌必然不是本实例，永远删不掉 → 每轮都判成「另一实例还在跑」而静默跳过
+        # （2026-11-26 18:04 起停摆 19 天）。这里直接删旧锁，删前复核它没被新实例换掉。
+        $nowItem = Get-Item -LiteralPath $lockFile -ErrorAction SilentlyContinue
+        if ($nowItem -and $nowItem.LastWriteTime -eq $staleWrite) {
+          Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+        }
+        continue
+      }
       return $false
     }
   }

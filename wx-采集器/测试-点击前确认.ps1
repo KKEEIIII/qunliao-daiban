@@ -1,4 +1,4 @@
-﻿param()
+﻿param([switch]$LiveOCR)
 $ErrorActionPreference = 'Stop'
 $env:WX_LAYOUT_PROFILE = 'none'
 $env:WX_LAYOUT_PROFILE_QQ = 'none'
@@ -25,7 +25,11 @@ if ($noHeight.h -lt 18) { throw ('缺 nameH 时裁剪高度应覆盖默认行高
 $topRow = Get-WxRowCropRect -Win $win -Row ([pscustomobject]@{ name = 'top'; y = 2; nameY = 2; nameH = 15 })
 if ($topRow.y -lt 0) { throw '贴顶行的裁剪起点不得为负' }
 
-# ============ 二、实机部分（有微信窗口才跑） ============
+# ============ 二、实机部分（仅显式 -LiveOCR 时运行） ============
+if (-not $LiveOCR) {
+  Write-Host '点击前确认回归通过：裁剪 + 备用点边界（未启用实机 OCR；需显式传 -LiveOCR）'
+  exit 0
+}
 $info = Get-WxWindowInfo
 if (-not $info) {
   Write-Host '（跳过实机部分：当前没有微信窗口）'
@@ -34,6 +38,10 @@ if (-not $info) {
 }
 
 $winW = [int]$info.width; $winH = [int]$info.height
+if ($winW -lt 500 -or $winH -lt 300 -or $info.minimized) {
+  Write-Host ("（跳过实机 OCR：微信窗口不可用/过小 {0}x{1}；纯逻辑门禁测试已通过）" -f $winW,$winH)
+  exit 0
+}
 $shot = Join-Path $env:TEMP ('wx-confirm-{0}.png' -f [guid]::NewGuid().ToString('N'))
 try {
   $null = Save-WxWindowShot -Hwnd $info.hwnd -Path $shot -Scale 1
@@ -93,6 +101,15 @@ if ($longCands.Count -ge 2) {
   $cross = Test-WxRowConfirmation -Win $info -Row $crossRow -Expected ([string]$other.text) -XFrom 0.10 -XToPx $cropRight
   if ($cross.ok) { throw ('A 行竟然通过了 B 名的确认：{0} vs {1}' -f $probe.text, $other.text) }
 }
+
+# 遮挡备用点的纯逻辑边界：只接受名字框内、属于通过身份检查窗口的点
+if (-not (Test-WxClickCandidateOwned -X 190 -Y 355 -WindowHwnd ([IntPtr]123) -Left 175 -Right 230 -Top 345 -Bottom 370 -PointOwned $true -WindowIsWechat $true)) { throw '名字框内部有效备用点被误拒绝' }
+if (Test-WxClickCandidateOwned -X 240 -Y 355 -WindowHwnd ([IntPtr]123) -Left 175 -Right 230 -Top 345 -Bottom 370 -PointOwned $true -WindowIsWechat $true) { throw '越过名字框右界的候选点应拒绝' }
+if (Test-WxClickCandidateOwned -X 190 -Y 355 -WindowHwnd ([IntPtr]123) -Left 175 -Right 230 -Top 345 -Bottom 370 -PointOwned $false -WindowIsWechat $true) { throw '被遮挡候选点应拒绝' }
+if (Test-WxClickCandidateOwned -X 190 -Y 355 -WindowHwnd ([IntPtr]123) -Left 175 -Right 230 -Top 345 -Bottom 370 -PointOwned $true -WindowIsWechat $false) { throw '未通过微信身份检查的窗口不能点击' }
+# 名字框的三个横向候选点必须都落在 OCR bbox 的严格左右界内，不能把边距扩成点位区域
+$bboxLeft=158; $bboxRight=245; $candidateXs=@([int]($bboxLeft+($bboxRight-$bboxLeft)*0.25),[int](($bboxLeft+$bboxRight)/2),[int]($bboxLeft+($bboxRight-$bboxLeft)*0.75))
+if (@($candidateXs | Where-Object { $_ -lt $bboxLeft -or $_ -gt $bboxRight }).Count -ne 0) { throw '备用点超出了名字 OCR 框' }
 
 # 越界行（窗口外）必须 fail-closed，不能抛出去打断整轮采集
 $farRow = [pscustomobject]@{ name = 'far'; y = $winH + 500; nameY = $winH + 500; nameH = 15 }

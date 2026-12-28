@@ -4,6 +4,12 @@
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
+# 2026-12-10：窗口尺寸阈值常量（原来散落在多个函数里、各写各的）
+$script:WX_MIN_WINDOW_W = 200       # 最小可采集窗口宽（px）
+$script:WX_MIN_WINDOW_H = 160       # 最小可采集窗口高（px）
+$script:QQ_MIN_CAPTURE_W = 300      # QQ 可采集/可截图的最小宽
+$script:QQ_MIN_CAPTURE_H = 250      # QQ 可采集/可截图的最小高
+
 # ============ Win32 ============
 if (-not ('WxNative' -as [type])) {
   Add-Type -TypeDefinition @"
@@ -70,6 +76,22 @@ public class WxNative {
       var t = new StringBuilder(512); GetWindowTextW(h, t, 512);
       var c = new StringBuilder(256); GetClassNameW(h, c, 256);
       res.Add(h.ToInt64() + "|" + IsWindowVisible(h) + "|" + IsIconic(h) + "|" + r.L + "|" + r.T + "|" + w + "|" + hh + "|" + c.ToString() + "|" + t.ToString());
+      return true; }, IntPtr.Zero);
+    return res; }
+
+  // 2026-12-03：QQ 专用窗口枚举。ListTopWindows 会丢掉 w<200/h<150 的窗口，
+  //   而 QQ 最小化后主面板正好是 159x27 → 旧逻辑找不到它、也不会去还原。
+  //   多返回 style/exstyle 两列，用来区分"真·最小化主面板"和 QQ 的诱饵/辅助窗口。
+  public static List<string> ListQqWindows(uint[] pids) {
+    var set = new HashSet<uint>(pids);
+    var res = new List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (!set.Contains(pid)) return true;
+      RECT r; GetWindowRect(h, out r);
+      var t = new StringBuilder(512); GetWindowTextW(h, t, 512);
+      var c = new StringBuilder(256); GetClassNameW(h, c, 256);
+      res.Add(h.ToInt64() + "|" + IsWindowVisible(h) + "|" + IsIconic(h) + "|" + r.L + "|" + r.T + "|" + (r.R - r.L) + "|" + (r.B - r.T) + "|" + c.ToString() + "|" + t.ToString() + "|0x" + GetWindowLong(h, -16).ToString("X") + "|0x" + GetWindowLong(h, -20).ToString("X"));
       return true; }, IntPtr.Zero);
     return res; }
 
@@ -312,6 +334,16 @@ function Get-WxRowCropRect {
   }
 }
 
+function Test-WxClickCandidateOwned {
+  <# 无鼠标输入的纯判定 helper：允许备用点只能来自名字框内部、且根窗必须仍是微信。 #>
+  param([Parameter(Mandatory=$true)][int]$X,[Parameter(Mandatory=$true)][int]$Y,
+    [Parameter(Mandatory=$true)][IntPtr]$WindowHwnd,[Parameter(Mandatory=$true)][int]$Left,
+    [Parameter(Mandatory=$true)][int]$Right,[Parameter(Mandatory=$true)][int]$Top,
+    [Parameter(Mandatory=$true)][int]$Bottom,[Parameter(Mandatory=$true)][bool]$PointOwned,
+    [bool]$WindowIsWechat=$false)
+  return ($PointOwned -and $WindowIsWechat -and $X -ge $Left -and $X -le $Right -and $Y -ge $Top -and $Y -le $Bottom)
+}
+
 function Save-WxRegionShot {
   <#
     .SYNOPSIS  从窗口当前画面裁一块区域，放大后存成 PNG（坐标是窗口像素）
@@ -470,7 +502,10 @@ function Get-WxChatListClipInfo {
   $topH = [int]$sel[0].h
   $hs = @($sel | Select-Object -Skip 1 | ForEach-Object { [int]$_.h } | Sort-Object)
   $medianH = [int]$hs[[int](($hs.Count - 1) / 2)]
-  $clipped = ($medianH -ge 10 -and $topH -gt 0 -and $topH -lt ($medianH * $Ratio))
+  if ($medianH -lt 10 -or $topH -lt 5) {
+    return [pscustomobject]@{ known = $false; clipped = $false; topH = $topH; medianH = $medianH; count = $sel.Count; topText = [string]$sel[0].text; reason = 'OCR 行高/内容不足，几何判据不可靠' }
+  }
+  $clipped = ($topH -gt 0 -and $topH -lt ($medianH * $Ratio))
   $reason = if ($clipped) { ('顶行被切（h={0} vs 常规 {1}）' -f $topH, $medianH) } else { ('顶行完整（h={0} / 常规 {1}）' -f $topH, $medianH) }
   return [pscustomobject]@{ known = $true; clipped = $clipped; topH = $topH; medianH = $medianH; count = $sel.Count; topText = [string]$sel[0].text; reason = $reason }
 }
@@ -577,9 +612,25 @@ function Invoke-WxOcr {
   #>
   param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [double]$Scale = 1.0   # 图是放大过的，坐标按此折算
+    [double]$Scale = 1.0,  # 图是放大过的，坐标按此折算
+    [double]$Upscale = 1.0 # 2026-12-28：OCR 前再放大几倍（QQ 正文小字）。坐标会再除以 Upscale。
   )
   $bmp = [System.Drawing.Bitmap]::FromFile($Path)
+  # 2026-12-28：QQ 抓图是原生分辨率（约 1155x1015），正文小字 OCR 错字/乱码多。
+  #   先双三次放大再 OCR（Windows OCR 对放大后的字识别明显更好）；坐标最后除以 Scale*Upscale。
+  $up = if ($Upscale -gt 1.01) { [double]$Upscale } else { 1.0 }
+  if ($up -gt 1.01) {
+    $nw = [Math]::Max(1, [int][Math]::Round($bmp.Width * $up))
+    $nh = [Math]::Max(1, [int][Math]::Round($bmp.Height * $up))
+    $scaled = New-Object System.Drawing.Bitmap($nw, $nh)
+    $g = [System.Drawing.Graphics]::FromImage($scaled)
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.DrawImage($bmp, 0, 0, $nw, $nh)
+    $g.Dispose()
+    $bmp.Dispose()
+    $bmp = $scaled
+  }
   $w = $bmp.Width; $h = $bmp.Height
   $rect = New-Object System.Drawing.Rectangle(0, 0, $w, $h)
   $locked = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -606,6 +657,8 @@ function Invoke-WxOcr {
 
   $rows = @()
   $div = if ($Scale -gt 1) { [double]$Scale } else { 1.0 }
+  $div = $div * $up   # 2026-12-28：把 Upscale 也折算掉，坐标仍回到窗口像素
+  if ($div -le 0) { $div = 1.0 }
   foreach ($line in $result.Lines) {
     $xs = @(); $ys = @(); $hs = @(); $ws = @(); $x2s = @()
     foreach ($word in $line.Words) {
@@ -677,6 +730,48 @@ function Get-WxWindowInfo {
     dpiFactor = $rp.factor
     dpiFixed  = $rp.corrected
   }
+}
+
+function Get-WxVisibleClickPoint {
+  <#
+    .SYNOPSIS  在同一会话名字框里找一个未被别的窗口覆盖的真实鼠标点击点
+    .DESCRIPTION
+      仅用于真实鼠标路径；先试原始点击点，再试名字框左/中/右。所有候选都限制在
+      OCR 已确认的名字行矩形内、且位于会话列表分界线左侧；绝不跨到相邻行或聊天面板。
+      如果行没有可靠的 OCR 横向矩形，则只允许原始点通过遮挡检查。
+  #>
+  param([Parameter(Mandatory=$true)]$Win, [Parameter(Mandatory=$true)]$Row,
+    [Parameter(Mandatory=$true)]$Cfg, [Parameter(Mandatory=$true)]$Primary)
+  $split = [int](Get-WxLayoutProfile -Win $Win -Cfg $Cfg).splitX
+  if ($script:WxSplitX -gt 0 -and $script:WxSplitX -lt $Win.width) { $split = [int]$script:WxSplitX }
+  $candidates = @([pscustomobject]@{ cx=[int]$Primary.cx; cy=[int]$Primary.cy; source='原点击点' })
+  $left = if ($Row.PSObject.Properties['nameX'] -and $Row.nameX -gt 0) { [int]$Row.nameX } elseif ($Row.PSObject.Properties['x']) { [int]$Row.x } else { 0 }
+  $right = if ($Row.PSObject.Properties['nameX2'] -and $Row.nameX2 -gt $left) { [int]$Row.nameX2 } elseif ($Row.PSObject.Properties['x2'] -and $Row.x2 -gt $left) { [int]$Row.x2 } else { 0 }
+  $y0 = if ($Row.PSObject.Properties['nameY'] -and $Row.nameY -gt 0) { [int]$Row.nameY } else { [int]$Row.y }
+  $h = if ($Row.PSObject.Properties['nameH'] -and $Row.nameH -gt 0) { [int]$Row.nameH } else { 0 }
+  if ($left -gt 0 -and $right -gt $left -and $h -ge 8) {
+    # OCR 行坐标是文字 bbox；把候选限制在 bbox 内（不扩边），避免落到角标/预览/相邻行。
+    $lx = [int]($Win.left + $left); $rx = [int]($Win.left + [Math]::Min($right, $split - 4))
+    $ty = [int]($Win.top + $y0); $by = [int]($ty + $h - 1)
+    $cy = [int]($ty + [Math]::Floor(($by - $ty) / 2))
+    if ($rx -gt $lx) {
+      foreach ($item in @(@([int]($lx + ($rx-$lx)*0.25),'名字框左侧'),@([int](($lx+$rx)/2),'名字框中部'),@([int]($lx + ($rx-$lx)*0.75),'名字框右侧'))) {
+        if ($item[0] -ge $lx -and $item[0] -le $rx) { $candidates += [pscustomobject]@{ cx=[int]$item[0]; cy=$cy; source=[string]$item[1] } }
+      }
+    }
+  }
+  $seen = @{}
+  $identity = Test-WxTargetWindowIdentity -Hwnd $Win.hwnd
+  $isWechat = [bool]($identity.valid -and [WxNative]::ForegroundMatches($Win.hwnd))
+  if (-not $isWechat) { return [pscustomobject]@{ ok=$false; cx=[int]$Primary.cx; cy=[int]$Primary.cy; source='微信身份/前台检查失败'; candidates=$candidates.Count } }
+  foreach ($p in $candidates) {
+    $key = '{0},{1}' -f $p.cx,$p.cy
+    if ($seen.ContainsKey($key)) { continue }; $seen[$key]=$true
+    if (Test-WxClickCandidateOwned -X $p.cx -Y $p.cy -WindowHwnd $Win.hwnd -Left $lx -Right $rx -Top $ty -Bottom $by -PointOwned ([WxNative]::SameRootWindow([WxNative]::TopAt($p.cx,$p.cy),$Win.hwnd)) -WindowIsWechat $isWechat) {
+      return [pscustomobject]@{ ok=$true; cx=$p.cx; cy=$p.cy; source=$p.source; candidates=$candidates.Count }
+    }
+  }
+  return [pscustomobject]@{ ok=$false; cx=[int]$Primary.cx; cy=[int]$Primary.cy; source='名字框候选点均被遮挡'; candidates=$candidates.Count }
 }
 
 function Invoke-WxClickAt {
@@ -897,12 +992,26 @@ function Test-WxHistoryCursorStable {
 }
 
 function Test-WxHistoryPageMatches {
-  param([string]$ExpectedTitle, [string[]]$ExpectedLines, [string]$ActualTitle, [string[]]$ActualLines)
+  param([string]$ExpectedTitle, [string[]]$ExpectedLines, [string]$ActualTitle, [string[]]$ActualLines, [int]$TailLines = 0)
   if ([string]::IsNullOrWhiteSpace($ExpectedTitle) -or [string]::IsNullOrWhiteSpace($ActualTitle)) { return $false }
   if (-not (Test-ChatHeaderIdentity -Actual $ActualTitle -Expected $ExpectedTitle)) { return $false }
   $expected = @($ExpectedLines | ForEach-Object { (([string]$_) -replace '\s', '').ToLowerInvariant() } | Where-Object { $_ })
   $actual = @($ActualLines | ForEach-Object { (([string]$_) -replace '\s', '').ToLowerInvariant() } | Where-Object { $_ })
   if ($expected.Count -lt 2 -or $actual.Count -lt 2) { return $false }
+  # 2026-12-05：滚回校验只比"标题 + 末 2 行"（模糊）。
+  #   原来要求整屏逐字相等，OCR 差一个字、或滚动期间来了一条新消息就误判失败，
+  #   wx|示例部门 的"滚回后标题或首屏正文未与操作前匹配"就是这么来的。
+  if ($TailLines -gt 0) {
+    $e2 = @($expected | Select-Object -Last $TailLines)
+    $a2 = @($actual | Select-Object -Last $TailLines)
+    if ($e2.Count -lt 1 -or $a2.Count -lt 1) { return $false }
+    $need = [Math]::Min(2, $e2.Count)
+    $hits = 0
+    for ($i = 0; $i -lt [Math]::Min($e2.Count, $a2.Count); $i++) {
+      if ($e2[$i] -eq $a2[$i] -or (Test-ChatTextSimilar -A $e2[$i] -B $a2[$i] -MinRatio 0.8)) { $hits++ }
+    }
+    return ($hits -ge $need)
+  }
   return (($expected -join "`n") -eq ($actual -join "`n"))
 }
 
@@ -1163,6 +1272,29 @@ function Find-WxWindowAny {
     if ($area -gt $bestArea) { $bestArea = $area; $best = [IntPtr][int64]$p[0] }
   }
   return $best
+}
+
+# 2026-12-05：用户空闲检测（长历史补扫只在用户不操作鼠标/键盘时跑，减少 INPUT_ABORTED）。
+if (-not ('WxInputIdle' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class WxInputIdle {
+  [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("kernel32.dll")] public static extern uint GetTickCount();
+  public static uint IdleSeconds() {
+    LASTINPUTINFO li = new LASTINPUTINFO();
+    li.cbSize = (uint)Marshal.SizeOf(li);
+    if (!GetLastInputInfo(ref li)) return 0;
+    return (GetTickCount() - li.dwTime) / 1000;
+  }
+}
+'@
+}
+function Test-WxUserIdle {
+  param([int]$Seconds = 60)
+  try { return ([WxInputIdle]::IdleSeconds() -ge [uint32]$Seconds) } catch { return $false }
 }
 
 # 只把窗口从最小化恢复出来，不抢焦点（只读采集用）
@@ -1652,6 +1784,16 @@ function Select-KeywordLines {
 #   ① 精确重叠：older 的尾部 == newer 的头部（连续 k 行）—— 滚动错开半屏时最准；
 #   ② 跨屏内容去重：同一行文本已在合并结果里出现过就丢弃 —— OCR 对同一行偶有差异，只靠①会重复。
 # 同一屏内部的重复（"收到"连发）保留，因为那是真实内容。
+# ⚠️ 2026-11-23：输入既可能是 string[]（老调用/测试），也可能是 **OCR 行对象[]**（QQ 采集器传的是
+#   [pscustomobject]@{x;y;text}）。pscustomobject 的 ToString() 是**空串** —— 直接 `-join` 只会得到
+#   一串换行，于是"合并后的正文"变成空正文（实测 示例群B 群 16 行被写成 15 个字全是换行 → 预筛丢弃 → 待办漏掉）。
+#   取文本一律走 Get-ChatLineText。
+function Get-ChatLineText($Line) {
+  if ($null -eq $Line) { return '' }
+  if ($Line -is [string]) { return $Line }
+  if ($Line.PSObject -and $Line.PSObject.Properties['text']) { return (Format-OcrText ([string]$Line.text)) }
+  return [string]$Line
+}
 function Merge-ChatScreens {
   param(
     [Parameter(Mandatory = $true)][object[]]$Screens,
@@ -1660,7 +1802,7 @@ function Merge-ChatScreens {
     [scriptblock]$Log = $null
   )
   if ($null -eq $Screens -or $Screens.Count -eq 0) { return @() }
-  $NormLine = { param($s) if ($null -eq $s) { return '' } return ($s -replace '\s', '') }
+  $NormLine = { param($s) $t = Get-ChatLineText $s; if (-not $t) { return '' } return ($t -replace '\s', '') }
   $merged = @($Screens[0])
   $seen = @{}
   foreach ($l in $merged) { $n = (& $NormLine $l); if ($n) { $seen[$n] = 1 } }
@@ -1668,8 +1810,8 @@ function Merge-ChatScreens {
     $older = @($Screens[$si]); $newer = @($merged); $k = 0
     $maxK = [Math]::Min($older.Count, $newer.Count)
     for ($kk = $maxK; $kk -ge 1; $kk--) {
-      $tail = ($older[($older.Count - $kk)..($older.Count - 1)]) -join "`n"
-      $head = ($newer[0..($kk - 1)]) -join "`n"
+      $tail = ((@($older[($older.Count - $kk)..($older.Count - 1)]) | ForEach-Object { Get-ChatLineText $_ }) -join "`n")
+      $head = ((@($newer[0..($kk - 1)]) | ForEach-Object { Get-ChatLineText $_ }) -join "`n")
       if ($tail -eq $head) { $k = $kk; break }
     }
     $rest = if ($k -ge $older.Count) { @() }
@@ -1756,6 +1898,78 @@ function Get-ChatAnchorRecords {
   return $fuzzyHit
 }
 
+# 2026-12-05：锚点/翻屏的模糊比对。
+# 为什么：OCR 会把同一行读出 1-2 个字的差异，原来的"逐字相等/包含"几乎永远命不中，
+#   于是锚点停不下来（或日志每屏"命中重叠 0 行"）。这里用编辑距离 + 80% 相似度兜住。
+function Get-ChatTextEditDistance {
+  param([string]$A, [string]$B, [int]$MaxDist = 99)
+  $a = [string]$A; $b = [string]$B
+  if ($a -eq $b) { return 0 }
+  if ([Math]::Abs($a.Length - $b.Length) -gt $MaxDist) { return $MaxDist + 1 }
+  $prev = New-Object int[] ($b.Length + 1)
+  for ($j = 0; $j -le $b.Length; $j++) { $prev[$j] = $j }
+  for ($i = 1; $i -le $a.Length; $i++) {
+    $cur = New-Object int[] ($b.Length + 1)
+    $cur[0] = $i
+    $rowMin = $i
+    for ($j = 1; $j -le $b.Length; $j++) {
+      $cost = if ($a[$i - 1] -eq $b[$j - 1]) { 0 } else { 1 }
+      $v = [Math]::Min([Math]::Min($prev[$j] + 1, $cur[$j - 1] + 1), $prev[$j - 1] + $cost)
+      $cur[$j] = $v
+      if ($v -lt $rowMin) { $rowMin = $v }
+    }
+    if ($rowMin -gt $MaxDist) { return $MaxDist + 1 }
+    $prev = $cur
+  }
+  return $prev[$b.Length]
+}
+
+function Test-ChatTextSimilar {
+  param([string]$A, [string]$B, [double]$MinRatio = 0.8)
+  # 2026-12-28：OCR 常在行尾多读一个逗号/句号（实测锚点行被读成「…@全体成员，」），
+  #   标点会把编辑距离顶过阈值 → 锚点永远命不中、白翻 15 屏。比较前两边都只保留
+  #   文字/数字/@/下划线（@ 必须保留：@全体成员 是关键词，不能当标点删掉）。
+  $a = (([string]$A -replace '\s', '') -replace '[^\p{L}\p{N}@_]', '')
+  $b = (([string]$B -replace '\s', '') -replace '[^\p{L}\p{N}@_]', '')
+  if ($a.Length -lt 4 -or $b.Length -lt 4) { return $false }
+  if ($a -eq $b) { return $true }
+  $short = if ($a.Length -le $b.Length) { $a } else { $b }
+  $long = if ($a.Length -gt $b.Length) { $a } else { $b }
+  if ($long.Contains($short) -and $short.Length -ge [Math]::Max(6, [Math]::Floor($long.Length * 0.5))) { return $true }
+  $minLen = [Math]::Min($a.Length, $b.Length)
+  # 2026-12-28：短行（8 字左右）OCR 抖动常有 2 个字差（如 "群主25新闻孙某" vs "群主25新闻孙某某"），
+  #   原 max(1, 20%) 只容 1 个 → 锚点永远命不中。≥6 字的行容差至少 2；长行仍按 80%。
+  $maxDist = if ($minLen -ge 6) { [Math]::Max(2, [int][Math]::Floor($minLen * (1.0 - $MinRatio))) } else { [Math]::Max(1, [int][Math]::Floor($minLen * (1.0 - $MinRatio))) }
+  return ((Get-ChatTextEditDistance -A $a -B $b -MaxDist $maxDist) -le $maxDist)
+}
+
+function Test-ChatScreenOverlap {
+  <# 两屏之间是否有"同一条消息"的重叠；返回命中的行数（>=1 才算接上）。
+     用于翻页安全：接不上说明滚过头/跳屏，调用方应标记未完成，不要硬合并。 #>
+  param([object[]]$Previous, [object[]]$Current, [double]$MinRatio = 0.8, [int]$Minimum = 1)
+  $prev = @()
+  foreach ($x in @($Previous)) {
+    $t = Get-ChatLineText $x
+    $n = ([string]$t -replace '\s', '')
+    if ($n.Length -ge 4) { $prev += $n }
+  }
+  $cur = @()
+  foreach ($x in @($Current)) {
+    $t = Get-ChatLineText $x
+    $n = ([string]$t -replace '\s', '')
+    if ($n.Length -ge 4) { $cur += $n }
+  }
+  if ($prev.Count -eq 0 -or $cur.Count -eq 0) { return 0 }
+  $hits = 0
+  foreach ($c in $cur) {
+    foreach ($p in $prev) {
+      if (Test-ChatTextSimilar -A $c -B $p -MinRatio $MinRatio) { $hits++; break }
+    }
+    if ($hits -ge $Minimum) { break }
+  }
+  return $hits
+}
+
 function Test-ChatAnchorHit {
   param([string[]]$Lines, [string[]]$Anchors, [int]$MinimumHits = 1)
   if ($null -eq $Anchors -or $Anchors.Count -eq 0 -or $null -eq $Lines -or $Lines.Count -eq 0) { return $false }
@@ -1766,7 +1980,7 @@ function Test-ChatAnchorHit {
     foreach ($a in $Anchors) {
       $aa = ([string]$a -replace '\s', '')
       if ([string]::IsNullOrWhiteSpace($aa) -or $matched.ContainsKey($aa)) { continue }
-      if ($n -eq $aa -or ($aa.Length -ge 8 -and $n.Length -ge 8 -and ($n.Contains($aa) -or $aa.Contains($n)))) { $matched[$aa] = $true; break }
+      if ($n -eq $aa -or (Test-ChatTextSimilar -A $n -B $aa -MinRatio 0.8)) { $matched[$aa] = $true; break }
     }
   }
   return ($matched.Count -ge [Math]::Max(1, $MinimumHits))
@@ -1967,7 +2181,16 @@ function Save-ChatAnchors {
   }
   $dir = Split-Path -Parent $AnchorFile
   if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-  [System.IO.File]::WriteAllLines($AnchorFile, $keep, (New-Object System.Text.UTF8Encoding($false)))
+  # 2026-12-05：原子写——先写同目录临时文件再整体替换，避免采集被中断时把锚点写坏。
+  $tmp = $AnchorFile + '.tmp-' + [guid]::NewGuid().ToString('N')
+  [System.IO.File]::WriteAllLines($tmp, $keep, (New-Object System.Text.UTF8Encoding($false)))
+  try {
+    if (Test-Path -LiteralPath $AnchorFile) { [System.IO.File]::Replace($tmp, $AnchorFile, $null) }
+    else { [System.IO.File]::Move($tmp, $AnchorFile) }
+  } catch {
+    Copy-Item -LiteralPath $tmp -Destination $AnchorFile -Force
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
 }
 
 # ==================== 锚点的稳定标识（2026-10-26）====================

@@ -10,7 +10,8 @@
 //   node 改状态.mjs list               列出未完成待办（编号 = "第N条"的 N）
 //   node 改状态.mjs done    <查询词>    标记完成
 //   node 改状态.mjs ignored <查询词>    忽略
-//   node 改状态.mjs open    <查询词>    重新打开（撤销完成/忽略）
+//   node 改状态.mjs deleted <查询词>    删除（软删除：隐藏 + 写墓碑，不会复活）
+//   node 改状态.mjs open    <查询词>    重新打开（撤销完成/忽略/删除）
 //   node 改状态.mjs add     <标题> [--due <ISO时间>]   新增待办（2026-10-16 起支持，手动加提醒用）
 // <查询词> 三种写法：
 //   数字（如 3）        = list 里的第 N 条（1 起）
@@ -31,21 +32,83 @@ const ws = resolve(here, '..')
 const todoDir = process.env.DSH_TODO_DIR || here
 const todosPath = join(todoDir, 'todos.json')
 const memoPath = join(todoDir, 'MEMO.md')
+const suppressedPath = join(todoDir, 'suppressed.json')
 const lockPath = join(todoDir, '改状态.lock')
 const pluginIndex = join(ws, 'dsh-msg-memo', 'lib', 'index.js')
+const SUPPRESS_TTL_DAYS = 90
+
+// 2026-12-05：墓碑。物理删除/忽略/完成时写一条 chat+evidence+title，
+// 插件合并前先查它 → 同一段历史再被采集时不会把删掉的待办"长回来"。
+function normText(s) { return String(s ?? '').replace(/\s+/g, '').replace(/[：:，。、．（）()]/g, '') }
+function loadSuppressed() {
+  try {
+    if (!existsSync(suppressedPath)) return []
+    const d = JSON.parse(readFileSync(suppressedPath, 'utf8').replace(/^\uFEFF/, ''))
+    const arr = Array.isArray(d) ? d : (Array.isArray(d?.items) ? d.items : [])
+    const cut = Date.now() - SUPPRESS_TTL_DAYS * 86400000
+    return arr.filter((x) => { const at = Date.parse(String(x?.at ?? '')); return !Number.isFinite(at) || at >= cut })
+  } catch { return [] }
+}
+function saveSuppressed(items) {
+  writeFileSync(suppressedPath, JSON.stringify({ version: 1, items }, null, 2), 'utf8')
+}
+function sameChatLoose(a, b) {
+  const x = normText(a), y = normText(b)
+  if (!x || !y) return false
+  if (x === y) return true
+  return x.length >= 2 && y.includes(x) || y.length >= 2 && x.includes(y)
+}
+function sameTodo(x, target) {
+  const chat = String(target?.source?.chat ?? target?.chat ?? '')
+  if (!sameChatLoose(x?.chat, chat)) return false
+  const title = normText(target?.title), oldTitle = normText(x?.title)
+  if (title && oldTitle && title === oldTitle) return true
+  const ev = normText(target?.evidence), oldEv = normText(x?.evidence)
+  return !!(ev && oldEv && (ev === oldEv || (ev.length >= 8 && oldEv.includes(ev)) || (oldEv.length >= 8 && ev.includes(oldEv))))
+}
+function addTombstone(target, status) {
+  const items = loadSuppressed().filter((x) => !sameTodo(x, target))
+  items.push({
+    chat: String(target?.source?.chat ?? target?.chat ?? ''),
+    title: String(target?.title ?? ''),
+    evidence: String(target?.evidence ?? ''),
+    due: target?.due ?? null,
+    status,
+    at: new Date().toISOString(),
+  })
+  saveSuppressed(items)
+}
+function removeTombstone(target) {
+  saveSuppressed(loadSuppressed().filter((x) => !sameTodo(x, target)))
+}
 
 const argv = process.argv.slice(2)
 const CMD = (argv[0] || '').toLowerCase()
 const QUERY = (argv.slice(1).join(' ')).trim()   // 允许"报名表"或"示例学校新闻 示例机构"这类带空格的
-const VALID_CMDS = new Set(['list', 'done', 'ignored', 'open', 'add'])
+const VALID_CMDS = new Set(['list', 'done', 'ignored', 'deleted', 'open', 'add', 'due', 'rename'])
 
 // add 的参数：标题允许空格；`--due <ISO时间>`（形如 2026-10-30T14:00:00+08:00）为可选截止时间
+// due 的参数：<查询词> --due <ISO时间> —— 只改截止时间，不动状态（2026-11-13 用户要求"改成15号"）
 let ADD_TITLE = ''
 let ADD_DUE = null
+let DUE_QUERY = ''
 if (CMD === 'add') {
   const i = QUERY.lastIndexOf(' --due ')
   if (i >= 0) { ADD_TITLE = QUERY.slice(0, i).trim(); ADD_DUE = QUERY.slice(i + ' --due '.length).trim() }
   else ADD_TITLE = QUERY
+}
+if (CMD === 'due') {
+  const i = QUERY.lastIndexOf(' --due ')
+  if (i >= 0) { DUE_QUERY = QUERY.slice(0, i).trim(); ADD_DUE = QUERY.slice(i + ' --due '.length).trim() }
+  else DUE_QUERY = QUERY
+}
+// rename 的参数：<查询词> --to <新标题>（补充地点、改措辞用，不动状态和时间）
+let RENAME_NEW = ''
+let RENAME_QUERY = ''
+if (CMD === 'rename') {
+  const i = QUERY.lastIndexOf(' --to ')
+  if (i >= 0) { RENAME_QUERY = QUERY.slice(0, i).trim(); RENAME_NEW = QUERY.slice(i + ' --to '.length).trim() }
+  else RENAME_QUERY = QUERY
 }
 
 const nowIso = () => {
@@ -75,13 +138,15 @@ function renderMemoLikePlugin(items) {
     else if (src[i] === '}') { depth -= 1; if (depth === 0) { end = i + 1; break } }
   }
   const fnSrc = src.slice(start, end)
-  const sandbox = { console, Date, Number, String, Array, Object, JSON, Boolean }
+  // ⚠️ renderMemo 依赖的模块级变量也要塞进沙箱：插件 2026-11-16 加了 confirmBelow（置信度闸门），
+  // 漏了它 → "confirmBelow is not defined" → 改状态/新增全部失败。
+  const sandbox = { console, Date, Number, String, Array, Object, JSON, Boolean, confirmBelow: 0.6 }
   vm.createContext(sandbox)
   vm.runInContext(`${fnSrc}\nthis.renderMemo = renderMemo`, sandbox)
   return sandbox.renderMemo(items)
 }
 
-const CLOSED = new Set(['done', 'ignored', 'expired'])
+const CLOSED = new Set(['done', 'ignored', 'deleted', 'expired'])
 const isActive = (it) => it && !CLOSED.has(String(it.status))
 
 /** 未完成列表的编号顺序 = list 命令打印的顺序（due 升序，无 due 排后；再按 createdAt） */
@@ -162,7 +227,7 @@ function releaseLock() {
 }
 
 if (!VALID_CMDS.has(CMD)) {
-  console.error('用法：\n  node 改状态.mjs list\n  node 改状态.mjs done <编号|id|关键词>\n  node 改状态.mjs ignored <编号|id|关键词>\n  node 改状态.mjs open <编号|id|关键词>\n  node 改状态.mjs add <标题> [--due <ISO时间>]')
+  console.error('用法：\n  node 改状态.mjs list\n  node 改状态.mjs done <编号|id|关键词>\n  node 改状态.mjs ignored <编号|id|关键词>\n  node 改状态.mjs deleted <编号|id|关键词>\n  node 改状态.mjs open <编号|id|关键词>\n  node 改状态.mjs add <标题> [--due <ISO时间>]\n  node 改状态.mjs due <编号|id|关键词> --due <ISO时间>')
   process.exit(1)
 }
 if (CMD !== 'list' && !QUERY) {
@@ -235,37 +300,77 @@ function run() {
   }
 
   // ── 解析查询词 ──
+  const Q = CMD === 'due' ? DUE_QUERY : CMD === 'rename' ? RENAME_QUERY : QUERY
   let target = null
-  if (/^\d+$/.test(QUERY)) {
-    const idx = Number(QUERY) - 1
+  if (/^\d+$/.test(Q)) {
+    const idx = Number(Q) - 1
     if (idx >= 0 && idx < act.length) target = act[idx]
     else {
-      console.error(`编号 ${QUERY} 超出范围：当前未完成只有 ${act.length} 条。当前列表：`)
+      console.error(`编号 ${Q} 超出范围：当前未完成只有 ${act.length} 条。当前列表：`)
       act.forEach((it, i) => console.error(lineOf(it, i)))
       return 1
     }
   } else {
     // 先精确 id，再 id 前缀，再标题包含
-    const byId = items.find((x) => x.id === QUERY)
-    const byPrefix = byId ? [] : items.filter((x) => x.id && x.id.startsWith(QUERY))
+    const byId = items.find((x) => x.id === Q)
+    const byPrefix = byId ? [] : items.filter((x) => x.id && x.id.startsWith(Q))
     const byTitle = (byId || byPrefix.length)
       ? []
-      : items.filter((x) => String(x.title || '').toLowerCase().includes(QUERY.toLowerCase()))
+      : items.filter((x) => String(x.title || '').toLowerCase().includes(Q.toLowerCase()))
     const cands = byId ? [byId] : byPrefix.length ? byPrefix : byTitle
     if (cands.length === 0) {
-      console.error(`没找到和"${QUERY}"匹配的待办。当前未完成：`)
+      console.error(`没找到和"${Q}"匹配的待办。当前未完成：`)
       act.forEach((it, i) => console.error(lineOf(it, i)))
       return 1
     }
     if (cands.length > 1) {
-      console.error(`"${QUERY}"匹配到 ${cands.length} 条，请说具体一点：`)
+      console.error(`"${Q}"匹配到 ${cands.length} 条，请说具体一点：`)
       cands.forEach((it, i) => console.error(lineOf(it, i)))
       return 2
     }
     target = cands[0]
   }
 
-  const newStatus = CMD === 'open' ? 'open' : CMD   // done / ignored / open
+  // ── due：只改截止时间，不动状态 ──
+  if (CMD === 'due') {
+    if (!ADD_DUE) { console.error('due 需要 --due：node 改状态.mjs due <编号|id|关键词> --due 2026-11-15T19:00:00+08:00'); return 1 }
+    if (Number.isNaN(Date.parse(ADD_DUE))) {
+      console.error(`--due 时间解析不了："${ADD_DUE}"（建议形如 2026-11-15T19:00:00+08:00）`)
+      return 1
+    }
+    const oldDue = fmtDue(target)
+    const stampD = new Date().toISOString().replace(/[:.]/g, '-')
+    copyFileSync(todosPath, `${todosPath}.bak-wx-${stampD}`)
+    if (existsSync(memoPath)) copyFileSync(memoPath, `${memoPath}.bak-wx-${stampD}`)
+    target.due = ADD_DUE
+    target.due_kind = 'absolute'
+    doc.updatedAt = nowIso()
+    const memoTextD = renderMemoLikePlugin(items)
+    writeFileSync(todosPath, JSON.stringify(doc, null, 2), 'utf8')
+    writeFileSync(memoPath, memoTextD, 'utf8')
+    console.log(`已改截止时间 ✅：${clipSmart(target.title, 50)}`)
+    console.log(`（${oldDue} → ${fmtDue(target)}；MEMO.md 已同步重建）`)
+    return 0
+  }
+
+  // ── rename：只改标题，不动状态和时间 ──
+  if (CMD === 'rename') {
+    if (!RENAME_NEW) { console.error('rename 需要 --to：node 改状态.mjs rename <编号|id|关键词> --to <新标题>'); return 1 }
+    const oldTitle = String(target.title || '')
+    const stampR = new Date().toISOString().replace(/[:.]/g, '-')
+    copyFileSync(todosPath, `${todosPath}.bak-wx-${stampR}`)
+    if (existsSync(memoPath)) copyFileSync(memoPath, `${memoPath}.bak-wx-${stampR}`)
+    target.title = RENAME_NEW
+    doc.updatedAt = nowIso()
+    const memoTextR = renderMemoLikePlugin(items)
+    writeFileSync(todosPath, JSON.stringify(doc, null, 2), 'utf8')
+    writeFileSync(memoPath, memoTextR, 'utf8')
+    console.log(`已改标题 ✅：${clipSmart(oldTitle, 40)} → ${clipSmart(RENAME_NEW, 40)}`)
+    console.log('（MEMO.md 已同步重建）')
+    return 0
+  }
+
+  const newStatus = CMD === 'open' ? 'open' : CMD   // done / ignored / deleted / open
   if (String(target.status) === newStatus) {
     console.log(`这条已经是该状态：${clipSmart(target.title, 50)}`)
     return 0
@@ -284,8 +389,11 @@ function run() {
   const memoText = renderMemoLikePlugin(items)
   writeFileSync(todosPath, JSON.stringify(doc, null, 2), 'utf8')
   writeFileSync(memoPath, memoText, 'utf8')
+  // 2026-12-05：删除/忽略/完成写墓碑；open 撤销时把墓碑删掉。
+  if (newStatus === 'open') removeTombstone(target)
+  else addTombstone(target, newStatus)
 
-  const label = { done: '已完成 ✅', ignored: '已忽略', open: '已重新打开' }[newStatus]
+  const label = { done: '已完成 ✅', ignored: '已忽略', deleted: '已删除（隐藏）', open: '已重新打开' }[newStatus]
   console.log(`${label}：${clipSmart(target.title, 50)}`)
   console.log(`（原截止 ${fmtDue(target)}；MEMO.md 已同步重建）`)
   return 0

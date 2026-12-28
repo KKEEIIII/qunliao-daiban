@@ -3,6 +3,32 @@ $ErrorActionPreference = 'Stop'
 $env:WX_LAYOUT_PROFILE = 'none'
 $env:WX_LAYOUT_PROFILE_QQ = 'none'
 . (Join-Path $PSScriptRoot 'wxlib.ps1')
+# 2026-12-02：下面那条"非微信窗口不得进入真实点击"原来直接拿 GetForegroundWindow()，
+#   可微信正好在最前面时它**就是**微信主窗口 -> 守卫正确地放行 -> 断言误报失败（12-02 实测踩到）。
+#   这里显式枚举一个肯定不是微信的顶层窗口，让这条安全断言与桌面状态无关。
+if (-not ('ForeignWin' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class ForeignWin {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  public static IntPtr Find() {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pid == 0) return true;
+      string n = ""; try { n = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return true; }
+      if (n == "Weixin" || n == "WeChat") return true;
+      found = h; return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+}
 $before = [WxGuardedInput]::Cursor()
 if ([WxGuardedInput]::OwnsPoint([IntPtr]::Zero,0,0)) { throw '零句柄不能被视作输入目标' }
 if ([WxNative]::SameRootWindow([IntPtr]::Zero, [WxNative]::GetForegroundWindow())) { throw '零窗口与前台窗口不得判为同一根窗口' }
@@ -47,7 +73,13 @@ if ($before[0] -ne $after[0] -or $before[1] -ne $after[1]) { throw '拒绝滚轮
 if ((Invoke-TargetWindowWheel -Hwnd ([IntPtr]::Zero) -X 0 -Y 0 -Notches 0) -ne 0) { throw '零滚动应无操作' }
 if ([WxGuardedInput]::Wheel([IntPtr]::Zero,$after[0],$after[1],120)) { throw '原生发送边界未拒绝无效窗口' }
 if (Invoke-TargetWindowClick -Hwnd ([IntPtr]::Zero) -X $after[0] -Y $after[1]) { throw '无效目标不应产生真实点击' }
-if (Invoke-TargetWindowClick -Hwnd ([WxNative]::GetForegroundWindow()) -X $after[0] -Y $after[1]) { throw '非微信窗口句柄不得进入真实点击' }
+
+# 显式换一个真的不是微信的窗口（前台恰好是微信时，原来那条等于在"检验"微信本身）
+$foreign = [ForeignWin]::Find()
+# 极端情况退到桌面句柄：只要能证明它不是微信，就仍然能验"不安全目标不会被点"
+if ($foreign -eq [IntPtr]::Zero) { $foreign = $desktop }
+if ([WxNative]::IsWechatMainWindow($foreign)) { throw '选择的外来窗口不应被识别成微信主窗口' }
+if (Invoke-TargetWindowClick -Hwnd $foreign -X $after[0] -Y $after[1]) { throw '非微信窗口句柄不得进入真实点击' }
 $afterClick = [WxGuardedInput]::Cursor()
 if ($after[0] -ne $afterClick[0] -or $after[1] -ne $afterClick[1]) { throw '拒绝无效点击后鼠标位置发生变化' }
 

@@ -28,7 +28,8 @@ param(
   [switch]$ScanMentions,      # 只扫描"@谁"的候选，方便配 myAliases，不采集
   [string]$ConfigPath = '',     # 指定配置文件（默认 config.json）。回归测试用来试不同开关，不动线上配置
   [switch]$Peek,              # 只看不写：不写 spool、不更新 state（文档/回归测试/自测清单都用它）
-  [switch]$Calibrate          # 只标定布局：量出窗口/DPI/列表宽度/标题条/行距，写 layout-profile.txt 后退出
+  [switch]$Calibrate,          # 只标定布局：量出窗口/DPI/列表宽度/标题条/行距，写 layout-profile.txt 后退出
+  [switch]$ForceHistoryCatchup # 手动强制长历史补扫（忽略空闲/安静时段；一次性补扫用）
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1196,14 +1197,18 @@ function Invoke-Pass([int]$index) {
         # 后台点击是发窗口消息、不经过屏幕，被遮挡也能点 → 这时不需要（也不该）做这个检查，
         # 否则"微信被别的窗口盖住"就无法采集了，而那正是后台模式要解决的场景。
         if (-not $bgOk) {
-          $topAt = [WxNative]::TopAt($pt.cx, $pt.cy)
-          if (-not [WxNative]::SameRootWindow($topAt, $info.hwnd) -or -not [WxNative]::ForegroundMatches($info.hwnd)) {
+          # 遮挡时只在已 OCR 确认的**同一名字行矩形**里找备用点，不跨行、不进入聊天面板。
+          $visiblePoint = Get-WxVisibleClickPoint -Win $info -Row $target -Cfg $cfg -Primary $pt
+          if (-not $visiblePoint.ok) {
             $occ = Get-WxOcclusionHint -X $pt.cx -Y $pt.cy -Expect $info.hwnd
             $occName = if ($occ) { ('0x{0}「{1}」' -f $occ.hwnd.ToInt64().ToString('X'), $occ.title) } else { '别的窗口' }
-            Log ("跳过「{0}」：({1},{2}) 处最顶层窗口是 {3}，不是微信 → 为避免误点已放弃" -f $target.name, $pt.cx, $pt.cy, $occName)
-            Log '        可操作办法：① 把微信窗口移到不被遮挡的位置；② 或让后台点击可用（它发窗口消息、不经过屏幕）；③ 或确认坐标空间是物理像素（上面"窗口 …"那行）'
+            Log ("跳过「{0}」：名字行内 {1} 个候选点均被遮挡；主点 ({2},{3}) 被 {4} 覆盖 → 为避免误点已放弃" -f $target.name, $visiblePoint.candidates, $pt.cx, $pt.cy, $occName)
             $target = $null
             break
+          }
+          if ($visiblePoint.cx -ne $pt.cx -or $visiblePoint.cy -ne $pt.cy) {
+            Log ("  原点击点被遮挡 → 改用同一名字行里的{0}点 ({1},{2})" -f $visiblePoint.source, $visiblePoint.cx, $visiblePoint.cy)
+            $pt.cx = $visiblePoint.cx; $pt.cy = $visiblePoint.cy
           }
         }
         Log ("点击会话「{0}」{1} @ 屏幕({2},{3})（窗口内 y={4} = 名字行 {5} + 偏移 {6}［字高 {7}×{8}］）{9}" -f `
@@ -1331,7 +1336,7 @@ function Invoke-Pass([int]$index) {
       $anchorRecs = @(Get-ChatAnchorRecords -AnchorFile $anchorFile -Key $anchorKey -Fuzzy $stable -Whitelist $wlList)
       $anchors = @($anchorRecs | ForEach-Object { $_.line })
       $anchorTime = $null
-      $anchorTmp = @($anchorRecs | Where-Object { $_.time } | Sort-Object { $_.time })
+      $anchorTmp = @($anchorRecs | Where-Object { $_.time } | Sort-Object { $_.time } -Descending)
       if ($anchorTmp.Count -gt 0) { $anchorTime = $anchorTmp[0].time }
       $anchorFileMissing = ($anchorRecs.Count -eq 0)
       $longAnchorCount = @($anchors | Where-Object { ([string]$_ -replace '\s', '').Length -ge 6 }).Count
@@ -1353,6 +1358,16 @@ function Invoke-Pass([int]$index) {
         $historyRollup | Add-Member -NotePropertyMembers @{ ([string]$anchorKey) = [pscustomobject]$pendingRec } -Force
         if (-not $Peek) { Save-Json $historyRollupPath $historyRollup }
       }
+      # 2026-12-05：锚点缺失，或上次成功超过 3 天 → 按当前屏重新起算。
+      #   25 天 backlog 不可能靠每轮 40 屏补完，硬补只会每次被 INPUT_ABORTED 打断；
+      #   这里接受"旧历史未补"，先把锚点和水位拉回当前，之后恢复增量。
+      $staleBacklog = [bool]($rollBacklog -and $lastWheelAt -and (($nowRoll - $lastWheelAt).TotalDays -ge 3))
+      $rebaselineGroup = [bool]($anchorFileMissing -or $staleBacklog)
+      if ($rebaselineGroup) {
+        $rollBacklog = $false
+        $historyScanDue = $false
+        Log ('  历史补扫：锚点缺失或上次成功超过 3 天（{0}）→ 按当前屏重新起算，旧历史不再补' -f $(if ($lastWheelAt) { $lastWheelAt.ToString('yyyy-MM-dd HH:mm') } else { '无记录' }))
+      }
       # R4（用户原话）：当前界面的时间就是上次锚点的时间 → 没有新消息，一次滚轮都不发。
       $curTimes = Get-ChatTimesFromLines -Lines $newestTexts -Now (Get-PassNow)
       $noNewByTime = [bool]($anchorTime -and $curTimes.newest -and ($curTimes.newest -le $anchorTime))
@@ -1368,6 +1383,7 @@ function Invoke-Pass([int]$index) {
       $histLimit = if ($untilAnchor -and ($anchors.Count -gt 0 -or $anchorTime)) { $histHardMax } else { $histInitial }
       if ($rollBacklog -or $anchorFileMissing) { $histLimit = $histHardMax }
       if (($anchorHitFirst -or $noNewByTime) -and -not $rollBacklog) { $histLimit = 0 }
+      if ($rebaselineGroup) { $histLimit = 0 }   # 锚点缺失/超 3 天：只读当前屏，重建锚点
       if ($rollBacklog) { Log ('  历史补扫：距上次滚轮成功已 {0:N0} 分钟，重新核对时间水位之后的消息' -f ($nowRoll - $lastWheelAt).TotalMinutes) }
       $screens = @(, $newestTexts)
       $historyUnsafe = $false
@@ -1386,6 +1402,23 @@ function Invoke-Pass([int]$index) {
       if ($rollBacklog) {
         # 未成功完成补扫前，不允许重复写相同屏；保持原水位，失败会留待下轮重试。
         $wheelAttempted = $false
+      }
+      # 2026-12-05：长 backlog（>1 天）只在用户空闲或安静时段跑；正常 1-2 屏补扫不受影响。
+      #   25 天那种已经在上面按"重新起算"处理；这里兜 1-3 天的可恢复 backlog。
+      $longBacklog = [bool](-not $rebaselineGroup -and $rollBacklog -and $lastWheelAt -and (($nowRoll - $lastWheelAt).TotalDays -ge 1))
+      if ($longBacklog -and -not $ForceHistoryCatchup) {
+        $idleSec = if ($cfg.PSObject.Properties['historyIdleSeconds']) { [int]$cfg.historyIdleSeconds } else { 60 }
+        $quietHours = if ($cfg.PSObject.Properties['historyQuietHours']) { @($cfg.historyQuietHours | ForEach-Object { [int]$_ }) } else { @(2, 3, 4, 5) }
+        $inQuiet = ($quietHours -contains [int]$nowRoll.Hour)
+        $idleNow = 0
+        try { $idleNow = [WxInputIdle]::IdleSeconds() } catch { }
+        if (-not ($idleNow -ge $idleSec -or $inQuiet)) {
+          $histLimit = 0
+          $wheelFailure = '用户在用电脑且不在安静时段，长补扫推迟'
+          Log ('  历史补扫：用户在用电脑（空闲 {0}s < {1}s）且不在安静时段 → 长补扫推迟到下次' -f $idleNow, $idleSec)
+        } else {
+          Log ('  历史补扫：允许长补扫（空闲 {0}s / 安静时段={1}）' -f $idleNow, $inQuiet)
+        }
       }
       if ($histLimit -gt 0 -and $histNotches -gt 0) {
         Log ("  往期滚动：目标=翻到上次记录的边界（上限 {0} 屏）" -f $histLimit)
@@ -1471,27 +1504,35 @@ function Invoke-Pass([int]$index) {
         if ($scrolledNotches -ne 0 -and $mayRestoreHistory -and $wheelScreensChanged) {
           # 已确认历史画面确实变化、且没有用户抢鼠标时，才尝试按实际刻度滚回。
           try {
-            [void](Invoke-WxWheel -Hwnd $info.hwnd -Notches (-$scrolledNotches) -StepDelayMs 40 -Win $info -Cfg $cfg -SplitX ([int]$script:WxSplitX) -HistoryGuard -HistoryCursor $historyCursor)
-            Start-Sleep -Milliseconds $histSettle
-            $restoreShot = Join-Path $shotDir ('hist-{0}-restore.png' -f [DateTime]::Now.ToString('HHmmss'))
-            $null = Save-WxWindowShot -Hwnd $info.hwnd -Path $restoreShot -Scale $ocrScale
-            $restoreRows = Invoke-WxOcr -Path $restoreShot -Scale $ocrScale
-            $restoreParsed = Get-ChatsFromRows $restoreRows
-            $restoreHeader = Get-ChatHeader $restoreParsed.chatLines
-            $restoreTexts = @($restoreParsed.chatLines | Sort-Object y | ForEach-Object { (Format-OcrText $_.text) } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-            $restoreMatches = Test-WxHistoryPageMatches -ExpectedTitle $header -ExpectedLines $historyStartLines -ActualTitle $restoreHeader -ActualLines $restoreTexts
-            $restoreTitleOk = Test-ChatHeaderIdentity -Actual $restoreHeader -Expected $header
-            $restoreContentOk = $restoreMatches
-            if (-not $restoreTitleOk -or -not $restoreContentOk) {
+            $restoreOk = $false
+            for ($ra = 1; $ra -le 2; $ra++) {
+              [void](Invoke-WxWheel -Hwnd $info.hwnd -Notches (-$scrolledNotches) -StepDelayMs 40 -Win $info -Cfg $cfg -SplitX ([int]$script:WxSplitX) -HistoryGuard -HistoryCursor $historyCursor)
+              Start-Sleep -Milliseconds $histSettle
+              $restoreShot = Join-Path $shotDir ('hist-{0}-restore-{1}.png' -f [DateTime]::Now.ToString('HHmmss'), $ra)
+              $null = Save-WxWindowShot -Hwnd $info.hwnd -Path $restoreShot -Scale $ocrScale
+              $restoreRows = Invoke-WxOcr -Path $restoreShot -Scale $ocrScale
+              $restoreParsed = Get-ChatsFromRows $restoreRows
+              $restoreHeader = Get-ChatHeader $restoreParsed.chatLines
+              $restoreTexts = @($restoreParsed.chatLines | Sort-Object y | ForEach-Object { (Format-OcrText $_.text) } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+              # 2026-12-05：只校验标题 + 末 2 行（模糊），不再要求整屏逐字相等。
+              $restoreTitleOk = Test-ChatHeaderIdentity -Actual $restoreHeader -Expected $header
+              $restoreContentOk = Test-WxHistoryPageMatches -ExpectedTitle $header -ExpectedLines $historyStartLines -ActualTitle $restoreHeader -ActualLines $restoreTexts -TailLines 2
+              if ($restoreTitleOk -and $restoreContentOk) { $restoreOk = $true; break }
+              Log ('  滚回状态未验证（第 {0}/2 次）：标题匹配={1}，末2行匹配={2}' -f $ra, $restoreTitleOk, $restoreContentOk)
+              if ($ra -lt 2) {
+                [void](Invoke-WxWheel -Hwnd $info.hwnd -Notches (-2) -StepDelayMs 40 -Win $info -Cfg $cfg -SplitX ([int]$script:WxSplitX) -HistoryGuard -HistoryCursor $historyCursor)
+                Start-Sleep -Milliseconds 400
+              }
+            }
+            if (-not $restoreOk) {
               $historyRestoreSucceeded = $false
               $historyUnsafe = $true
-              $wheelFailure = '滚回后标题或首屏正文未与操作前匹配'
-              Log ('  滚回状态未验证：标题匹配={0}，首屏匹配={1}' -f $restoreTitleOk, $restoreContentOk)
+              $wheelFailure = '滚回后标题或末2行未与操作前匹配'
               throw $wheelFailure
             }
             $historyRestoreSucceeded = $true
             if ($sawHistoryContent -and $wheelScreensChanged) { $wheelSucceeded = $true; $wheelSuccessAt = Get-Date }
-            Log ('  往期滚动：实际翻动 {0} 格，已通过标题和首屏正文确认恢复' -f $scrolledNotches)
+            Log ('  往期滚动：实际翻动 {0} 格，已通过标题+末2行确认恢复' -f $scrolledNotches)
           } catch {
             Log ('  停止恢复滚动：' + $_.Exception.Message)
             $historyRestoreSucceeded = $false
@@ -1609,6 +1650,31 @@ function Invoke-Pass([int]$index) {
         $hashes | Add-Member -NotePropertyMembers @{ ([string]$header) = $hash } -Force
       }
 
+      # 2026-12-05：WeChat 锚点也改成"最新 6 行 + 各自时间"，并且在 hash 早退之前保存；
+      #   否则内容没变化的群锚点永远不前进。旧实现存最旧 3 行，长历史群每小时重翻到底。
+      $recTimes = Get-ChatTimesFromLines -Lines $merged -Now (Get-PassNow)
+      $anchorRecords = @()
+      $runningTime = $null
+      foreach ($line0 in @($merged)) {
+        $lineText = [string]$line0
+        $lineTime = ConvertFrom-ChatTimeText -Text $lineText -Now (Get-PassNow)
+        if ($lineTime) { $runningTime = $lineTime }
+        if ((Norm $lineText).Length -ge 6 -and (Norm $lineText) -notmatch '^(群聊成员|群成员|群公告|公告)$') {
+          $anchorRecords += [pscustomobject]@{ line = $lineText; time = $runningTime }
+        }
+      }
+      if (-not $Peek -and $text.Length -ge 4 -and $anchorRecords.Count -gt 0) {
+        $take = [Math]::Min(6, $anchorRecords.Count)
+        $tail = @($anchorRecords[($anchorRecords.Count - $take)..($anchorRecords.Count - 1)])
+        Save-ChatAnchors -AnchorFile $anchorFile -Key $anchorKey -Records $tail -Take 6 -ConsolidateFuzzy $stable -ConsolidateWhitelist $wlList
+      }
+      # 2026-12-05：每群一行锚点状态，便于排查"锚点有没有前进"。
+      Log ("  [锚点] {0} saved={1} lines={2} time={3}" -f $stable, [bool](-not $Peek -and $text.Length -ge 4 -and $anchorRecords.Count -gt 0), $anchorRecords.Count, $(if ($recTimes.newest) { $recTimes.newest.ToString('MM-dd HH:mm') } else { 'null' }))
+      try {
+        $line = (Get-Date).ToString('o') + "`twx`t" + $stable + "`t0`t" + $anchorRecords.Count + "`t" + $(if ($recTimes.newest) { $recTimes.newest.ToString('o') } else { '' }) + "`t" + [bool](-not $Peek -and $text.Length -ge 4 -and $anchorRecords.Count -gt 0) + "`n"
+        [IO.File]::AppendAllText((Join-Path $stateDir 'anchor-state.tsv'), $line, (New-Object Text.UTF8Encoding($false)))
+      } catch { }
+
       if ($hashKnown -and -not $isNew) {
         Log '  → 正文与上次成功记录完全相同，抑制重复 spool 记录（changed=false 不进入消费游标）'
       } elseif ($text.Length -lt 4) {
@@ -1621,19 +1687,8 @@ function Invoke-Pass([int]$index) {
         Append-Record $rec | Out-Null; $written++
         Log ("  → 正文只读到 {0} 字 → 退回记录列表预览（避免这次变化白丢）" -f $text.Length)
       } else {
-        # R6（2026-10-27）：消息发送时间结构化（以前只藏在正文第一行的 "昨天19：22" 里）。
-        $recTimes = Get-ChatTimesFromLines -Lines $merged -Now (Get-PassNow)
+        # R6（2026-10-27）：消息发送时间结构化（$recTimes 已在 hash 判断前算好）。
         $sendIso = if ($recTimes.oldest) { $recTimes.oldest.ToString('o') } else { $null }
-        $anchorRecords = @()
-        $runningTime = $null
-        foreach ($line0 in @($merged)) {
-          $lineText = [string]$line0
-          $lineTime = ConvertFrom-ChatTimeText -Text $lineText -Now (Get-PassNow)
-          if ($lineTime) { $runningTime = $lineTime }
-          if ((Norm $lineText).Length -ge 6 -and (Norm $lineText) -notmatch '^(群聊成员|群成员|群公告|公告)$') {
-            $anchorRecords += [pscustomobject]@{ line = $lineText; time = $runningTime }
-          }
-        }
         $rec = [ordered]@{
           kind = 'chat'; ts = (Get-Date).ToString('o'); source = 'wechat-screenshot-ocr'
           chat = $header; expected = $c.name; verified = $verified
@@ -1642,9 +1697,14 @@ function Invoke-Pass([int]$index) {
           lines = @($cleanLines | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; t = $_.t } })
         }
         Append-Record $rec | Out-Null; $written++
-        # 记下"这一轮记到的最旧 3 行 + 它们的发送时间"：下一轮翻页读到它就停（2026-10-19 / 2026-10-27）
-        if (-not $Peek) { Save-ChatAnchors -AnchorFile $anchorFile -Key $anchorKey -Lines $merged -ConsolidateFuzzy $stable -ConsolidateWhitelist $wlList -Time $recTimes.oldest -Records $anchorRecords }
+        # 锚点已在 hash 判断前保存（最新 6 行 + 各自时间）。
         Log ("  → 标题「{0}」 校验={1} 内容变化={2} 正文 {3} 字" -f $header, $verified, $isNew, $text.Length)
+      }
+      if ($rebaselineGroup -and -not $Peek -and $text.Length -ge 4) {
+        $rollRec = [ordered]@{ lastAttempt = (Get-Date).ToString('o'); lastWheelSuccess = (Get-Date).ToString('o'); lastFailure = '锚点缺失/上次成功超过3天：已按当前屏重新起算（旧历史未补）'; attempted = $false; succeeded = $false; backlog = $false }
+        $historyRollup | Add-Member -NotePropertyMembers @{ ([string]$anchorKey) = [pscustomobject]$rollRec } -Force
+        Save-Json $historyRollupPath $historyRollup
+        Log '  历史补扫：已按当前屏重新起算（backlog 清零；旧历史未补）'
       }
       if (-not $Peek -and $historyScanDue -and -not $historyUnsafe) {
         $rollRec = [ordered]@{ lastAttempt = (Get-Date).ToString('o'); lastWheelSuccess = $(if ($wheelSucceeded -and $rollWheelTime) { $rollWheelTime.ToString('o') } elseif ($lastWheelAt) { $lastWheelAt.ToString('o') } else { $null }); lastFailure = ''; attempted = $wheelAttempted; succeeded = [bool]$wheelSucceeded; backlog = $false }
